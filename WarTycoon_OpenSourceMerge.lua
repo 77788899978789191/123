@@ -73,6 +73,58 @@ local function getSeatOccupantPlayer(seat)
     return nil
 end
 
+-- [2026 载具识别] HeatseekSeat 标签 + Params.VehicleHealth
+local function getMyVehicle()
+    local c = LP.Character
+    local h = c and c:FindFirstChild("Humanoid")
+    local seat = h and h.SeatPart
+    return seat and seat:FindFirstAncestorOfClass("Model") or nil
+end
+
+local function getVehicleRecords()
+    local out = {}
+    local seen = {}
+    for _, seat in ipairs(CollectionService:GetTagged("HeatseekSeat")) do
+        local model = seat:FindFirstAncestorOfClass("Model")
+        if model and not seen[model] then
+            local params = model:FindFirstChild("Params")
+            local hp = params and params:FindFirstChild("VehicleHealth")
+            if not hp or (hp:IsA("ValueBase") and hp.Value > 0) then
+                seen[model] = true
+                out[#out + 1] = {
+                    model = model, seat = seat, health = hp,
+                    root = model.PrimaryPart or seat,
+                    player = getSeatOccupantPlayer(seat),
+                }
+            end
+        end
+    end
+    if #out == 0 then
+        -- 旧版兼容：Game Systems 载具目录
+        local gs = workspace:FindFirstChild("Game Systems")
+        if gs then
+            for _, name in ipairs({
+                "Gunship Workspace", "Plane Workspace", "Tank Workspace", "Boat Workspace",
+                "Drone Workspace", "Helicopter Workspace", "RC Workspace", "Vehicle Workspace",
+                "Hovercraft Workspace", "Submarine Workspace",
+            }) do
+                local folder = gs:FindFirstChild(name)
+                if folder then
+                    for _, model in ipairs(folder:GetChildren()) do
+                        if model:IsA("Model") then
+                            local part = model.PrimaryPart or model:FindFirstChildWhichIsA("BasePart")
+                            if part then
+                                out[#out + 1] = {model = model, root = part}
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return out
+end
+
 if getgenv then
     local okGen, gen = pcall(getgenv)
     if okGen and type(gen) == "table" and type(gen.WT_Merge_Unload) == "function" then
@@ -117,13 +169,14 @@ local S = {
     hitboxOn = false, hitboxSize = 2,                    
     headHitbox = false, headSize = 1.2, headTeamCheck = true,  
     noRecoil = false,                                    
-    noSpread = false, noSway = false, noDrop = false, fastBullets = false, infRange = false,
-    infAmmo = false,                                     
+    noSpread = false, noSway = false, noDrop = false,
     aura = false, auraRadius = 30, auraRate = 0.2, auraTeamCheck = true, auraWeaponOnly = false,  
-    rpgAuto = false, rpgRate = 2, rpgVehicles = false,    
+    rpgAuto = false, rpgRate = 2, rpgVehicles = true,
+    rpgFov = 300, rpgMaxDist = 5000, rpgTeamCheck = false, rpgVisible = true,
+    rpgPrediction = true, rpgInstant = true, rpgAutoFire = true, rocketAim = false,
+    instantBullets = false,
     triggerBot = false, triggerFov = 100, triggerRate = 0.15,
     rapidFire = false, rapidRate = 8,
-    autoReload = false,
     
     esp = false, espColor = Color3.fromRGB(255, 60, 60), espTeamCheck = true,
     espDraw = false, espBox = true, espName = true, espDist = true, espHealth = true, espTracer = false, espMaxDist = 1200,
@@ -154,7 +207,7 @@ local S = {
     gravityOn = false, gravityScale = 1, timeOn = false, clockTime = 14,
     waypoint = nil,
     
-    fullAuto = false, alwaysChambered = false, skipFriends = false,
+    skipFriends = false,
     silentExtend = false, autoFlares = false,
     weaponEsp = false, espBoxFill = false, espHealthText = false,
     chamsFill = 0.5, chamsOutline = 0, tracerOrigin = "顶部",
@@ -172,6 +225,18 @@ local I18N = {
         ["通用工具"] = "Universal Tools",
         ["防坠落虚空"] = "Anti-Void",
         ["Ctrl + 点击传送"] = "Ctrl + Click Teleport",
+        ["RPG Silent Aim（静默锁定）"] = "RPG Silent Aim",
+        ["RPG 自动开火"] = "RPG Auto Fire",
+        ["RPG 最大距离"] = "RPG Max Distance",
+        ["RPG 弹道预判"] = "RPG Prediction",
+        ["RPG 秒杀命中（即时爆炸）"] = "RPG Instant Explosion",
+        ["RPG 仅可见目标"] = "RPG Visible Only",
+        ["RPG 队伍检查"] = "RPG Team Check",
+        ["Mig-23 火箭静默（S-8）"] = "Mig-23 Rocket Silent (S-8)",
+        ["RPG 参数基准（2026 ACS）"] = "RPG Reference (2026 ACS)",
+        ["Instant Bullets（即时命中）"] = "Instant Bullets",
+        ["重新注入瞄准核心（Silent/RPG）"] = "Re-inject Aim Core",
+        ["No Recoil（无后坐/无扩散/无晃动/无下坠）"] = "No Recoil / Spread / Sway / Drop",
         ["歌单导入"] = "Playlist Import",
         ["支持网易云歌单/歌曲链接、QQ/酷狗/汽水单曲页，或直接粘贴“歌名 - 歌手”，逗号或换行分隔。"] = "Supports NetEase playlist/song links, QQ/Kugou/Soda song pages, or \"Title - Artist\" lists separated by commas or new lines.",
         ["歌单链接或歌名列表"] = "Playlist link or song list",
@@ -1850,8 +1915,14 @@ local function buildAimFilter()
     local filter = {}
     local c = LP.Character
     if c then table.insert(filter, c) end
+    local cam = workspace.CurrentCamera
+    if cam then table.insert(filter, cam) end
+    local myVehicle = getMyVehicle()
+    if myVehicle then table.insert(filter, myVehicle) end
     local lps = workspace:FindFirstChild("LocalPartStorage")
     if lps then table.insert(filter, lps) end
+    local shells = getShellsFolder()
+    if shells then table.insert(filter, shells) end
     return filter
 end
 
@@ -2068,6 +2139,8 @@ local function buildRayFilter()
     if c then table.insert(f, c) end
     local cam = workspace.CurrentCamera
     if cam then table.insert(f, cam) end
+    local myVehicle = getMyVehicle()
+    if myVehicle then table.insert(f, myVehicle) end
     local lps = workspace:FindFirstChild("LocalPartStorage")
     if lps then table.insert(f, lps) end
     local shells = getShellsFolder()
@@ -2098,7 +2171,7 @@ local function isVisible(part, origin)
 end
 
 local function getSilentTarget(origin)
-    if not S.silent then return nil end
+    if not (S.silent or S.instantBullets) then return nil end
     if S.silentChance < 100 and math.random(1, 100) > S.silentChance then return nil end
     local cam = workspace.CurrentCamera
     if not cam then return nil end
@@ -2180,6 +2253,85 @@ local function functionName(fn)
     return nil
 end
 
+-- 弹道预判：解 |相对位置 + 速度t - 加速度t²/2| = 弹速*t
+local function solveIntercept(origin, position, velocity, speed, acceleration, maxTime)
+    if not speed or speed <= 0 then return nil end
+    local relative = position - origin
+    local t = math.max(0.001, relative.Magnitude / speed)
+    for _ = 1, 12 do
+        local q = relative + velocity * t - acceleration * (0.5 * t * t)
+        local length = q.Magnitude
+        if length < 0.001 then return nil end
+        local errorDistance = length - speed * t
+        if math.abs(errorDistance) < 0.05 then return q.Unit, t end
+        local derivative = q:Dot(velocity - acceleration * t) / length - speed
+        if math.abs(derivative) < 0.001 then return nil end
+        local nextTime = t - errorDistance / derivative
+        if nextTime <= 0 or nextTime > maxTime then return nil end
+        t = nextTime
+    end
+    local q = relative + velocity * t - acceleration * (0.5 * t * t)
+    if math.abs(q.Magnitude - speed * t) <= 0.25 then return q.Unit, t end
+    return nil
+end
+
+-- RPG / 载具目标选择：优先 HeatseekSeat 载具，其次玩家 / NPC
+local rpgTargetPart
+local function getRPGTarget(origin)
+    local cam = workspace.CurrentCamera
+    if not cam then return nil end
+    local center = cam.ViewportSize / 2
+    local maxDist = S.rpgMaxDist or 5000
+    local fov = S.rpgFov or 300
+    local myVehicle = getMyVehicle()
+    local best, bestScore
+
+    local function consider(part, model, player)
+        if not part or not part.Parent then return end
+        if model == myVehicle then return end
+        if S.rpgTeamCheck and player and sameTeam(player) then return end
+        local pos, onScreen = cam:WorldToViewportPoint(part.Position)
+        if not onScreen then return end
+        local pixels = (Vector2.new(pos.X, pos.Y) - center).Magnitude
+        if pixels > fov then return end
+        local dist = (part.Position - origin).Magnitude
+        if dist > maxDist then return end
+        if S.rpgVisible and not isVisible(part, origin) then return end
+        local score = pixels + dist * 0.01
+        if not bestScore or score < bestScore then
+            best, bestScore = part, score
+        end
+    end
+
+    if S.rpgVehicles then
+        for _, rec in ipairs(getVehicleRecords()) do
+            if rec.model.Parent and rec.root and rec.root.Parent then
+                if not rec.health or rec.health.Value > 0 then
+                    consider(rec.root, rec.model, rec.player)
+                end
+            end
+        end
+    end
+    if not best then
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p ~= LP and p.Character and not p.Character:FindFirstChildOfClass("ForceField") then
+                local hum = p.Character:FindFirstChild("Humanoid")
+                local head = p.Character:FindFirstChild("Head") or p.Character:FindFirstChild("HumanoidRootPart")
+                if hum and hum.Health > 0 and head then consider(head, p.Character, p) end
+            end
+        end
+        if S.aimNpc then
+            for _, rec in pairs(npcCache) do
+                if rec.model.Parent and rec.hum.Health > 0 then
+                    consider(rec.head or rec.root, rec.model, nil)
+                end
+            end
+        end
+    end
+    rpgTargetPart = best
+    return best
+end
+
 -- 新版 ACS：ACS_Client.ACS_Framework -> getsenv(Shoot) -> upvalue[14] = CreateBullet
 local function resolveACS()
     local c = LP.Character
@@ -2221,8 +2373,11 @@ local function planACSShot(acs, ads)
     if type(config) ~= "table" or not tool or not tool.Parent or not serializer or not events then
         return nil
     end
-    if config.Type ~= "Gun" then return nil end
-    if config.CustomShellType and config.CustomShellType ~= "Bullet" then return nil end
+    local isLauncher = (config.Type == "Launcher")
+    local wantLauncher = isLauncher and S.rpgAuto
+    local wantGun = (config.Type == "Gun") and (S.silent or S.instantBullets)
+    if not wantLauncher and not wantGun then return nil end
+    if wantGun and config.CustomShellType and config.CustomShellType ~= "Bullet" then return nil end
     local cam = workspace.CurrentCamera
     if not cam then return nil end
     local origin
@@ -2235,26 +2390,43 @@ local function planACSShot(acs, ads)
         local muzzle = handle and handle:FindFirstChild("Muzzle")
         origin = muzzle and muzzle.WorldCFrame.Position or cam.CFrame.Position
     end
-    local target = getSilentTarget(origin)
+    local target
+    if wantLauncher then
+        target = getRPGTarget(origin)
+    else
+        target = getSilentTarget(origin)
+    end
     if not target then return nil end
     local speed = tonumber(config.MuzzleVelocity) or tonumber(config.ShellSpeed) or 400
     local maxDist = tonumber(config.ShellMaxDist) or 7000
+    if wantLauncher and S.rpgMaxDist then maxDist = math.min(maxDist, S.rpgMaxDist) end
     local dist = (target.Position - origin).Magnitude
     if dist < 0.01 or dist > maxDist then return nil end
-    local direction = target.Position - origin
-    if S.silentPrediction > 0 and target.AssemblyLinearVelocity then
-        direction = direction + target.AssemblyLinearVelocity * (dist / math.max(speed, 1)) * S.silentPrediction
+    local acceleration = Vector3.new(0, -(workspace.Gravity or 196.2) / 2, 0)
+    local velocity = Vector3.zero
+    if wantLauncher then
+        if S.rpgPrediction and target.AssemblyLinearVelocity then
+            velocity = target.AssemblyLinearVelocity
+        end
+    elseif S.silentPrediction > 0 and target.AssemblyLinearVelocity then
+        velocity = target.AssemblyLinearVelocity
     end
-    direction = direction.Unit
+    local direction = solveIntercept(origin, target.Position, velocity, speed, acceleration,
+        math.min(15, maxDist / math.max(speed, 1)))
+    if not direction then
+        direction = (target.Position - origin).Unit
+    end
+    local shellType = wantLauncher and (config.CustomShellType or "Explosive") or "Bullet"
+    local shellName = config.CustomShellName or shellType
     local data = {
         weaponName = tool.Name,
         bulletID = LP.Name .. tostring(LP.UserId) .. tostring(math.floor(tick() * 1000)) .. tostring(math.random(111, 999)),
         maxPenetrationCount = config.maxPenetrationCount or 3,
         currentPenetrationCount = 0,
         penetrationMultiplier = config.penetrationMultiplier or 0.8,
-        shellType = "Bullet",
-        shellName = config.CustomShellName or "Bullet",
-        localShellName = ads and "Invisible" or (config.CustomShellName or "Bullet"),
+        shellType = shellType,
+        shellName = shellName,
+        localShellName = (wantGun and ads) and "Invisible" or shellName,
         shellSpeed = speed,
         shellMaxDist = maxDist,
         filterDescendants = {acs.character},
@@ -2263,21 +2435,92 @@ local function planACSShot(acs, ads)
     return {
         origin = origin, direction = direction, data = data, shoot = shootModule,
         serializer = serializer, events = events,
+        explosive = wantLauncher, rpg = wantLauncher,
+        instant = (wantLauncher and S.rpgInstant) or (wantGun and S.instantBullets),
     }
+end
+
+-- 即时命中：复用游戏 BulletHitDetector / ExplosiveHitDetector
+local bulletDetector, explosiveDetector
+local function getDetector(explosive)
+    if explosive and explosiveDetector then return explosiveDetector end
+    if not explosive and bulletDetector then return bulletDetector end
+    local modules = RS:FindFirstChild("Modules")
+    local projectile = modules and modules:FindFirstChild("Projectile")
+    if not projectile then return nil end
+    local mod = projectile:FindFirstChild(explosive and "ExplosiveHitDetector" or "BulletHitDetector")
+    if not mod then return nil end
+    local ok, loaded = pcall(require, mod)
+    if ok and type(loaded) == "table" then
+        if explosive then explosiveDetector = loaded else bulletDetector = loaded end
+        return loaded
+    end
+    return nil
+end
+
+local function resolveInstant(shot)
+    local detector = getDetector(shot.explosive)
+    if not detector or type(detector.onHit) ~= "function" then return false end
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.IgnoreWater = true
+    local excluded = {LP.Character}
+    local cam = workspace.CurrentCamera
+    if cam then table.insert(excluded, cam) end
+    local shells = getShellsFolder()
+    if shells then table.insert(excluded, shells) end
+    local proxy = Instance.new("Part")
+    proxy.Name = "WT_Merge_Impact"
+    proxy.Anchored = true
+    proxy.CanCollide = false
+    proxy.Transparency = 1
+    proxy.Size = Vector3.new(0.2, 0.2, 0.2)
+    proxy.Parent = workspace
+    local ok = pcall(function()
+        local origin = shot.origin
+        local ray = shot.direction.Unit * (shot.data.shellMaxDist or 7000)
+        for _ = 1, 32 do
+            params.FilterDescendantsInstances = excluded
+            local hit = workspace:Raycast(origin, ray, params)
+            if not hit then break end
+            local part = hit.Instance
+            local pierces = false
+            if type(detector.canRayPierce) == "function" then
+                local before = shot.data.currentPenetrationCount or 0
+                local okPierce, result = pcall(detector.canRayPierce, LP, part, shot.data)
+                local after = shot.data.currentPenetrationCount or 0
+                pierces = okPierce and result or false
+                -- canRayPierce 内部已结算穿透伤害时不再重复 onHit
+                if after > before then pierces = true end
+            end
+            if not pierces then
+                if shot.explosive then proxy.Position = hit.Position end
+                pcall(detector.onHit, LP, part, hit.Position, proxy, shot.data, hit)
+                break
+            end
+            if table.find(excluded, part) then break end
+            table.insert(excluded, part)
+        end
+    end)
+    pcall(function() proxy:Destroy() end)
+    return ok
 end
 
 local function fireACS(acs, shot)
     local ev = shot.events and shot.events:FindFirstChild("ServerBullet")
     if not ev or not shot.serializer or type(shot.serializer.ToArray) ~= "function" then return false end
-    return pcall(function()
-        if shot.shoot and type(shot.shoot.fire) == "function" then
-            shot.shoot.fire(LP, shot.origin, shot.direction, shot.data)
-        end
+    if shot.shoot and type(shot.shoot.fire) == "function" then
+        pcall(shot.shoot.fire, LP, shot.origin, shot.direction, shot.data)
+    end
+    local fired = pcall(function()
         ev:FireServer(shot.origin, shot.direction, shot.serializer.ToArray(shot.data))
     end)
+    if fired and shot.instant then pcall(resolveInstant, shot) end
+    return fired
 end
 
 local function installLegacySilent()
+    if silent.installed and silent.mode == "FastCast" then return true end
     local bfs = RS:FindFirstChild("BulletFireSystem")
     local fast = bfs and bfs:FindFirstChild("FastCastRedux")
     local active = fast and fast:FindFirstChild("ActiveCast")
@@ -2311,6 +2554,7 @@ local function installLegacySilent()
     silent.original = old
     silent.mode = "FastCast"
     silent.installed = true
+    silent.create = newFn
     silent.character = LP.Character
     return true
 end
@@ -2331,7 +2575,7 @@ local function installSilent()
         local original
         local okHook, err = pcall(function()
             original = hookfunction(acs.create, newcclosure(function(ads)
-                if not S.silent or acs.character ~= LP.Character then
+                if not (S.silent or S.rpgAuto or S.instantBullets) or acs.character ~= LP.Character then
                     return original(ads)
                 end
                 silent.shots = (silent.shots or 0) + 1
@@ -2360,7 +2604,60 @@ end
 
 task.spawn(function()
     while ScriptAlive and task.wait(2) do
-        if S.silent then pcall(installSilent) end
+        if S.silent or S.rpgAuto or S.instantBullets then pcall(installSilent) end
+    end
+end)
+
+-- [2026 Mig-23] 火箭弹静默：hook PlaneControl.WeaponModule.GetAimPoint
+local rocketHook, rocketPlane, rocketModule
+local function uninstallRocketAim()
+    if rocketHook then pcall(restorefunction, rocketHook) end
+    rocketHook, rocketPlane, rocketModule = nil, nil, nil
+end
+
+local function installRocketAim()
+    local c = LP.Character
+    local control = c and c:FindFirstChild("PlaneControl")
+    if not control or not hookfunction or not newcclosure then return false end
+    if rocketPlane == c and rocketHook then return true end
+    local weaponModule = control:FindFirstChild("WeaponModule")
+    if not weaponModule then return false end
+    local ok, module = pcall(require, weaponModule)
+    if not ok or type(module) ~= "table" or type(module.SetPlane) ~= "function" then return false end
+    local ups = getUpvalueList(module.SetPlane)
+    local aimFn = ups and ups[16]
+    if type(aimFn) ~= "function" or functionName(aimFn) ~= "GetAimPoint" then return false end
+    uninstallRocketAim()
+    local original
+    local okHook = pcall(function()
+        original = hookfunction(aimFn, newcclosure(function(plane, distance)
+            if not S.rocketAim then return original(plane, distance) end
+            local cam = workspace.CurrentCamera
+            if not cam then return original(plane, distance) end
+            local origin = cam.CFrame.Position
+            local target = getRPGTarget(origin)
+            if not target then return original(plane, distance) end
+            local acceleration = Vector3.new(0, -(workspace.Gravity or 196.2) / 2, 0)
+            local direction = solveIntercept(origin, target.Position, Vector3.zero, 600, acceleration, 12)
+            if not direction then return original(plane, distance) end
+            return origin + direction * 1000
+        end))
+    end)
+    if not okHook then return false end
+    rocketHook, rocketPlane, rocketModule = aimFn, c, module
+    return true
+end
+
+task.spawn(function()
+    while ScriptAlive and task.wait(1) do
+        if S.rocketAim then
+            if LP.Character ~= rocketPlane then
+                uninstallRocketAim()
+                pcall(installRocketAim)
+            end
+        elseif rocketHook then
+            uninstallRocketAim()
+        end
     end
 end)
 
@@ -2384,29 +2681,6 @@ task.spawn(function()
                                         s.Spread = 0
                                     end
                                 end)
-                            end
-                        end
-                    end
-                end
-            end
-        end
-    end
-end)
-
-task.spawn(function()
-    while ScriptAlive and task.wait(0.8) do
-        if S.infAmmo then
-            local c = getChar()
-            if c then
-                local bags = {c}
-                local bp = LP:FindFirstChild("Backpack")
-                if bp then table.insert(bags, bp) end
-                for _, bag in ipairs(bags) do
-                    for _, tool in ipairs(bag:GetChildren()) do
-                        if tool:IsA("Tool") then
-                            local ammo = tool:FindFirstChild("Ammo")
-                            if ammo and ammo:IsA("ValueBase") then
-                                pcall(function() ammo.Value = 999 end)
                             end
                         end
                     end
@@ -2700,83 +2974,6 @@ local function findRPG()
     return nil
 end
 
--- =====================================================================
--- [2026 载具识别] HeatseekSeat 标签 + Params.VehicleHealth
--- =====================================================================
-local function getMyVehicle()
-    local c = LP.Character
-    local h = c and c:FindFirstChild("Humanoid")
-    local seat = h and h.SeatPart
-    return seat and seat:FindFirstAncestorOfClass("Model") or nil
-end
-
-local function getVehicleRecords()
-    local out = {}
-    local seen = {}
-    for _, seat in ipairs(CollectionService:GetTagged("HeatseekSeat")) do
-        local model = seat:FindFirstAncestorOfClass("Model")
-        if model and not seen[model] then
-            local params = model:FindFirstChild("Params")
-            local hp = params and params:FindFirstChild("VehicleHealth")
-            if not hp or (hp:IsA("ValueBase") and hp.Value > 0) then
-                seen[model] = true
-                out[#out + 1] = {
-                    model = model, seat = seat, health = hp,
-                    root = model.PrimaryPart or seat,
-                    player = getSeatOccupantPlayer(seat),
-                }
-            end
-        end
-    end
-    return out
-end
-
-local function getVehicleTarget()
-    local hrp = getHRP()
-    if not hrp then return nil end
-    local best, bestD
-    local myVehicle = getMyVehicle()
-    for _, rec in ipairs(getVehicleRecords()) do
-        if rec.model ~= myVehicle and rec.root and rec.root.Parent then
-            if not (rec.player and sameTeam(rec.player)) then
-                local d = (rec.root.Position - hrp.Position).Magnitude
-                if (not bestD or d < bestD) and d < 900 then
-                    best = rec.root
-                    bestD = d
-                end
-            end
-        end
-    end
-    if best then return best end
-
-    -- 旧版兼容：Game Systems 各载具目录
-    local gs = workspace:FindFirstChild("Game Systems")
-    if not gs then return nil end
-    local names = {
-        "Gunship Workspace", "Plane Workspace", "Tank Workspace", "Boat Workspace",
-        "Drone Workspace", "Helicopter Workspace", "RC Workspace", "Vehicle Workspace",
-        "Hovercraft Workspace", "Submarine Workspace",
-    }
-    for _, name in ipairs(names) do
-        local folder = gs:FindFirstChild(name)
-        if folder then
-            for _, model in ipairs(folder:GetChildren()) do
-                if model:IsA("Model") and model ~= myVehicle then
-                    local part = model.PrimaryPart or model:FindFirstChildWhichIsA("BasePart")
-                    if part then
-                        local d = (part.Position - hrp.Position).Magnitude
-                        if (not bestD or d < bestD) and d < 600 then
-                            best = part
-                            bestD = d
-                        end
-                    end
-                end
-            end
-        end
-    end
-    return best
-end
-
 local rpgWarned = false
 
 task.spawn(function()
@@ -2790,31 +2987,20 @@ task.spawn(function()
                     pcall(function() c.Humanoid:EquipTool(tool) end)
                     task.wait(0.3)
                 end
-                local hrp = getHRP()
-                local target, bestD
-                if S.rpgVehicles then target = getVehicleTarget() end
-                if not target and hrp then
-                    for _, p in ipairs(Players:GetPlayers()) do
-                        if p ~= LP and p.Character then
-                            local head = p.Character:FindFirstChild("Head")
-                            local hum = p.Character:FindFirstChild("Humanoid")
-                            if head and hum and hum.Health > 0 and not sameTeam(p) then
-                                local d = (head.Position - hrp.Position).Magnitude
-                                if (not bestD or d < bestD) and d < 500 then
-                                    target = head
-                                    bestD = d
-                                end
-                            end
+                local cam = workspace.CurrentCamera
+                if cam then
+                    local target = getRPGTarget(cam.CFrame.Position)
+                    if target and S.rpgAutoFire then
+                        -- ACS hook 会接管弹道；未注入时才用镜头瞄准兜底
+                        if silent.mode ~= "ACS" then
+                            cam.CFrame = CFrame.new(cam.CFrame.Position, target.Position)
                         end
+                        pcall(function() tool:Activate() end)
                     end
                 end
-                if target then
-                    workspace.CurrentCamera.CFrame = CFrame.new(workspace.CurrentCamera.CFrame.Position, target.Position)
-                end
-                pcall(function() tool:Activate() end)
             elseif not rpgWarned then
                 rpgWarned = true
-                notify("RPG Auto", "背包里没有 RPG/Rocket/Launcher 类武器，请先购买或拾取。")
+                notify("RPG", "背包里没有 RPG/Rocket/Launcher 类武器，请先购买或拾取。")
             end
             task.wait(rate)
         end
@@ -2826,8 +3012,6 @@ local function gunKind(n)
     if string.find(n, "spread", 1, true) then return "spread" end
     if string.find(n, "sway", 1, true) then return "sway" end
     if string.find(n, "bulletdrop", 1, true) or string.find(n, "bulletgravity", 1, true) then return "drop" end
-    if string.find(n, "bulletspeed", 1, true) or string.find(n, "muzzlevelocity", 1, true) then return "speed" end
-    if n == "range" or string.find(n, "bulletrange", 1, true) or string.find(n, "maxrange", 1, true) then return "range" end
     return nil
 end
 
@@ -2854,18 +3038,9 @@ local function applyGunMods()
                     local active = (kind == "spread" and S.noSpread)
                         or (kind == "sway" and S.noSway)
                         or (kind == "drop" and S.noDrop)
-                        or (kind == "speed" and S.fastBullets)
-                        or (kind == "range" and S.infRange)
                     if active then
                         if not gunSaved[v] then gunSaved[v] = {base = v.Value, kind = kind} end
-                        local base = gunSaved[v].base
-                        if kind == "spread" or kind == "sway" or kind == "drop" then
-                            v.Value = 0
-                        elseif kind == "speed" then
-                            v.Value = base * 3
-                        elseif kind == "range" then
-                            v.Value = math.max(base, 10000)
-                        end
+                        v.Value = 0
                     elseif gunSaved[v] then
                         v.Value = gunSaved[v].base
                         gunSaved[v] = nil
@@ -2878,7 +3053,7 @@ end
 
 task.spawn(function()
     while ScriptAlive and task.wait(0.3) do
-        if S.noSpread or S.noSway or S.noDrop or S.fastBullets or S.infRange or next(gunSaved) then
+        if S.noSpread or S.noSway or S.noDrop or next(gunSaved) then
             applyGunMods()
         end
     end
@@ -2970,6 +3145,7 @@ local function ensureDrawESP(p)
         hpBg = newDrawing("Square"),
         hpBar = newDrawing("Square"),
         hpText = newDrawing("Text"),
+        armorText = newDrawing("Text"),
         tracer = newDrawing("Line"),
     }
     if not t.box then return nil end
@@ -2992,6 +3168,9 @@ local function ensureDrawESP(p)
     t.hpText.Size = 11
     t.hpText.Center = true
     t.hpText.Outline = true
+    t.armorText.Size = 11
+    t.armorText.Center = false
+    t.armorText.Outline = true
     t.tracer.Thickness = 1
     t.tracer.Transparency = 1
     drawESP[p] = t
@@ -3062,6 +3241,18 @@ local function updateDrawESP()
                         t.hpText.Position = Vector2.new(x, y + h + 24)
                         t.hpText.Color = Color3.fromRGB(255, 255, 255)
 
+                        local armor = c:GetAttribute("Armor") or c:GetAttribute("Armour")
+                        if type(armor) ~= "number" then
+                            local av = c:FindFirstChild("Armor") or c:FindFirstChild("Armour")
+                            if av and av:IsA("ValueBase") then armor = av.Value end
+                        end
+                        t.armorText.Visible = type(armor) == "number" and armor > 0
+                        if type(armor) == "number" and armor > 0 then
+                            t.armorText.Text = "Armor " .. tostring(math.floor(armor))
+                            t.armorText.Position = Vector2.new(x, y + h + 38)
+                            t.armorText.Color = Color3.fromRGB(120, 200, 255)
+                        end
+
                         t.tracer.Visible = S.espTracer
                         if S.tracerOrigin == "底部" then
                             t.tracer.From = Vector2.new(center.X, cam.ViewportSize.Y)
@@ -3090,51 +3281,6 @@ onRender(function()
     pcall(updateDrawESP)
 end)
 
-local weaponBoolSaved = {}
-local lastWeaponBool = 0
-local function applyWeaponBools()
-    for v in pairs(weaponBoolSaved) do
-        if not v.Parent then weaponBoolSaved[v] = nil end
-    end
-    local tools = {}
-    local c = getChar()
-    local eq = c and c:FindFirstChildWhichIsA("Tool")
-    if eq then table.insert(tools, eq) end
-    local bp = LP:FindFirstChild("Backpack")
-    if bp then
-        for _, t in ipairs(bp:GetChildren()) do
-            if t:IsA("Tool") then table.insert(tools, t) end
-        end
-    end
-    for _, tool in ipairs(tools) do
-        for _, v in ipairs(tool:GetDescendants()) do
-            if v:IsA("BoolValue") then
-                local n = string.lower(v.Name)
-                local isAuto = string.find(n, "automatic", 1, true) or string.find(n, "fullauto", 1, true)
-                    or string.find(n, "auto fire", 1, true) or n == "auto"
-                local isChamber = string.find(n, "chamber", 1, true) ~= nil
-                local want = (isAuto and S.fullAuto) or (isChamber and S.alwaysChambered)
-                if want then
-                    if weaponBoolSaved[v] == nil then weaponBoolSaved[v] = v.Value end
-                    pcall(function() v.Value = true end)
-                elseif weaponBoolSaved[v] ~= nil then
-                    pcall(function() v.Value = weaponBoolSaved[v] end)
-                    weaponBoolSaved[v] = nil
-                end
-            end
-        end
-    end
-end
-
-onHeartbeat(function()
-    local now = os.clock()
-    if now - lastWeaponBool < 0.5 then return end
-    lastWeaponBool = now
-    if S.fullAuto or S.alwaysChambered or next(weaponBoolSaved) then
-        pcall(applyWeaponBools)
-    end
-end)
-
 local function scanWorkspace(fn)
     local myChar = LP.Character
     for _, a in ipairs(workspace:GetChildren()) do
@@ -3161,7 +3307,8 @@ task.spawn(function()
             if hum.Health <= 0 then return end
             local head = model:FindFirstChild("Head")
             local root = model:FindFirstChild("HumanoidRootPart")
-            if head and root and not root.Anchored then
+            if head and root and not root.Anchored
+                and not (root.AssemblyRootPart and root.AssemblyRootPart.Anchored) then
                 fresh[model] = {model = model, hum = hum, head = head, root = root}
             end
         end
@@ -3595,6 +3742,137 @@ onHeartbeat(function()
     pcall(updateWorldESP)
 end)
 
+-- 载具 ESP：方框 / 名称 / 血量 / 距离 / 屏幕外箭头
+local vehicleDraw = {}
+local function hideVehicleDraw(t)
+    if not t then return end
+    for _, obj in pairs(t) do pcall(function() obj.Visible = false end) end
+end
+
+local function ensureVehicleDraw(model)
+    local t = vehicleDraw[model]
+    if t then return t end
+    if not DrawingAPI then return nil end
+    t = {
+        box = newDrawing("Square"),
+        name = newDrawing("Text"),
+        info = newDrawing("Text"),
+        arrow = newDrawing("Triangle"),
+    }
+    if not t.box then return nil end
+    t.box.Thickness = 1
+    t.box.Filled = false
+    t.box.Transparency = 1
+    t.name.Size = 14
+    t.name.Center = true
+    t.name.Outline = true
+    t.name.Font = 2
+    t.info.Size = 12
+    t.info.Center = true
+    t.info.Outline = true
+    t.arrow.Filled = true
+    t.arrow.Thickness = 1
+    vehicleDraw[model] = t
+    return t
+end
+
+local lastVehicleESP = 0
+onRender(function()
+    local now = os.clock()
+    if now - lastVehicleESP < 0.1 then return end
+    lastVehicleESP = now
+    local cam = workspace.CurrentCamera
+    if not cam or not DrawingAPI then return end
+    local vp = cam.ViewportSize
+    local center = vp / 2
+    local seen = {}
+    if S.espVehicles then
+        for _, rec in ipairs(getVehicleRecords()) do
+            local model, root = rec.model, rec.root
+            if model.Parent and root and root.Parent and (not rec.health or rec.health.Value > 0) then
+                if not (rec.player and S.espTeamCheck and sameTeam(rec.player)) then
+                    local dist = (root.Position - cam.CFrame.Position).Magnitude
+                    if dist <= 3000 then
+                        local point, onScreen = cam:WorldToViewportPoint(root.Position)
+                        local t = ensureVehicleDraw(model)
+                        if t then
+                            seen[model] = true
+                            local color = rec.player and Color3.fromRGB(80, 170, 255)
+                                or Color3.fromRGB(255, 170, 70)
+                            local x, y, w, h = point.X - 30, point.Y - 20, 60, 40
+                            local okBox, bounds, size = pcall(model.GetBoundingBox, model)
+                            if okBox and bounds and size then
+                                local minX, minY, maxX, maxY = math.huge, math.huge, -math.huge, -math.huge
+                                local half, valid = size / 2, true
+                                for _, sx in ipairs({-1, 1}) do
+                                    for _, sy in ipairs({-1, 1}) do
+                                        for _, sz in ipairs({-1, 1}) do
+                                            local wp = bounds:PointToWorldSpace(Vector3.new(half.X * sx, half.Y * sy, half.Z * sz))
+                                            local sp, vis = cam:WorldToViewportPoint(wp)
+                                            if not vis then valid = false end
+                                            minX, minY = math.min(minX, sp.X), math.min(minY, sp.Y)
+                                            maxX, maxY = math.max(maxX, sp.X), math.max(maxY, sp.Y)
+                                        end
+                                    end
+                                end
+                                if valid and maxX - minX < vp.X * 3 and maxY - minY < vp.Y * 3 then
+                                    x, y = minX, minY
+                                    w, h = math.max(8, maxX - minX), math.max(8, maxY - minY)
+                                end
+                            end
+                            if onScreen then
+                                t.box.Visible, t.name.Visible, t.info.Visible = true, true, true
+                                t.arrow.Visible = false
+                                t.box.Position = Vector2.new(x, y)
+                                t.box.Size = Vector2.new(w, h)
+                                t.box.Color = color
+                                t.name.Text = model.Name
+                                t.name.Position = Vector2.new(x + w / 2, math.max(2, y - 17))
+                                t.name.Color = color
+                                if rec.health then
+                                    t.info.Text = string.format("%d HP  |  %d studs", math.floor(rec.health.Value), math.floor(dist))
+                                else
+                                    t.info.Text = string.format("%d studs", math.floor(dist))
+                                end
+                                t.info.Position = Vector2.new(x + w / 2, y + h + 3)
+                                t.info.Color = Color3.fromRGB(225, 232, 241)
+                            else
+                                t.box.Visible, t.name.Visible, t.info.Visible = false, false, false
+                                if S.offScreenArrow then
+                                    local rel = cam.CFrame:PointToObjectSpace(root.Position)
+                                    local dir = Vector2.new(rel.X, -rel.Y)
+                                    if dir.Magnitude < 0.001 then dir = Vector2.new(0, 1) end
+                                    dir = dir.Unit
+                                    local edge = center + dir * math.min(
+                                        (vp.X / 2 - 40) / math.max(math.abs(dir.X), 0.001),
+                                        (vp.Y / 2 - 40) / math.max(math.abs(dir.Y), 0.001))
+                                    local side = Vector2.new(-dir.Y, dir.X)
+                                    t.arrow.PointA = edge + dir * 10
+                                    t.arrow.PointB = edge - dir * 7 + side * 6
+                                    t.arrow.PointC = edge - dir * 7 - side * 6
+                                    t.arrow.Color = color
+                                    t.arrow.Visible = true
+                                else
+                                    t.arrow.Visible = false
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    for model, t in pairs(vehicleDraw) do
+        if not seen[model] then
+            hideVehicleDraw(t)
+            if not model.Parent then
+                for _, obj in pairs(t) do pcall(function() obj:Remove() end) end
+                vehicleDraw[model] = nil
+            end
+        end
+    end
+end)
+
 local fovCircle = newDrawing("Circle")
 if fovCircle then
     fovCircle.Thickness = 1
@@ -3603,6 +3881,17 @@ if fovCircle then
     fovCircle.Transparency = 1
     fovCircle.Visible = false
     fovCircle.Color = Color3.fromRGB(255, 255, 255)
+end
+
+local rpgLockDot = newDrawing("Circle")
+if rpgLockDot then
+    rpgLockDot.Thickness = 2
+    rpgLockDot.NumSides = 20
+    rpgLockDot.Filled = false
+    rpgLockDot.Radius = 6
+    rpgLockDot.Transparency = 1
+    rpgLockDot.Visible = false
+    rpgLockDot.Color = Color3.fromRGB(255, 190, 80)
 end
 
 local chH = newDrawing("Line")
@@ -3816,7 +4105,23 @@ onRender(function(dt)
         fovCircle.Visible = S.fovCircle
         if S.fovCircle then
             fovCircle.Position = mouse
-            fovCircle.Radius = S.aimbot and S.aimFov or S.silentFov
+            local holdingRPG = findRPG() ~= nil
+            if holdingRPG and S.rpgAuto then
+                fovCircle.Radius = S.rpgFov or 300
+            else
+                fovCircle.Radius = S.aimbot and S.aimFov or S.silentFov
+            end
+        end
+    end
+
+    if rpgLockDot then
+        local show = S.rpgAuto and findRPG() and rpgTargetPart and rpgTargetPart.Parent
+        if show then
+            local sp, onScreen = cam:WorldToViewportPoint(rpgTargetPart.Position)
+            rpgLockDot.Visible = onScreen
+            if onScreen then rpgLockDot.Position = Vector2.new(sp.X, sp.Y) end
+        else
+            rpgLockDot.Visible = false
         end
     end
 
@@ -4256,29 +4561,6 @@ task.spawn(function()
     end
 end)
 
-task.spawn(function()
-    while ScriptAlive and task.wait(0.4) do
-        if S.autoReload then
-            local c = getChar()
-            local tool = c and c:FindFirstChildWhichIsA("Tool")
-            if tool then
-                local ammo = tool:FindFirstChild("Ammo")
-                local maxAmmo = tool:FindFirstChild("MaxAmmo") or tool:FindFirstChild("AmmoMax")
-                if ammo and ammo:IsA("ValueBase") then
-                    local maxV = maxAmmo and maxAmmo:IsA("ValueBase") and maxAmmo.Value or 0
-                    if (maxV > 0 and ammo.Value < maxV * 0.3) or (maxV == 0 and ammo.Value <= 0) then
-                        pcall(function()
-                            VirtualInput:SendKeyEvent(true, Enum.KeyCode.R, false, game)
-                            task.wait(0.05)
-                            VirtualInput:SendKeyEvent(false, Enum.KeyCode.R, false, game)
-                        end)
-                    end
-                end
-            end
-        end
-    end
-end)
-
 local selectedTarget = ""
 
 local function findPlayerByName(name)
@@ -4426,9 +4708,12 @@ local function cleanupDrawings()
     for _, h in pairs(weaponHighlights) do pcall(function() h:Destroy() end) end
     weaponHighlights = {}
     if arrowObj then pcall(function() arrowObj:Remove() end) end
-    for v in pairs(weaponBoolSaved) do weaponBoolSaved[v] = nil end
-    local leftovers = {fovCircle, chH, chV, chDot, wmText, hudFps, hudPing, hudSpeed, hudCoords, hudPlayers}
-    for i = 1, 10 do
+    for _, t in pairs(vehicleDraw) do
+        for _, obj in pairs(t) do pcall(function() obj:Remove() end) end
+    end
+    vehicleDraw = {}
+    local leftovers = {fovCircle, chH, chV, chDot, rpgLockDot, wmText, hudFps, hudPing, hudSpeed, hudCoords, hudPlayers}
+    for i = 1, #leftovers do
         local obj = leftovers[i]
         if obj then pcall(function() obj:Remove() end) end
     end
@@ -4443,8 +4728,11 @@ local function runDiagnostics()
     local active = fast and fast:FindFirstChild("ActiveCast")
     table.insert(lines, "旧版 ActiveCast: " .. (active and "找到" or "缺失"))
     table.insert(lines, "ACS CreateBullet: " .. (resolveACS() and "已定位" or "缺失"))
+    table.insert(lines, "RPG 爆炸检测器: " .. (getDetector(true) and "OK" or "缺失"))
+    table.insert(lines, "子弹命中检测器: " .. (getDetector(false) and "OK" or "缺失"))
     table.insert(lines, "Silent 模式: " .. tostring(silent.mode or "未注入"))
     table.insert(lines, "Silent 命中: " .. tostring(silent.assisted or 0) .. "/" .. tostring(silent.shots or 0))
+    table.insert(lines, "Mig-23 Hook: " .. (rocketHook and "OK" or "未注入"))
     local npcCount = 0
     for _ in pairs(npcCache) do npcCount = npcCount + 1 end
     table.insert(lines, "NPC: " .. tostring(npcCount))
@@ -4623,9 +4911,12 @@ local function findGuiButton(keywords, needVisible)
     for _, obj in ipairs(pg:GetDescendants()) do
         if obj:IsA("GuiButton") and (not needVisible or obj.Visible) then
             local n = string.lower(obj.Name)
-            if not (string.find(n, "purchase") or string.find(n, "robux") or string.find(n, "buy")) then
+            local label = ""
+            if obj:IsA("TextButton") then label = string.lower(tostring(obj.Text or "")) end
+            local hay = n .. " " .. label
+            if not (string.find(hay, "purchase") or string.find(hay, "robux") or string.find(hay, "buy")) then
                 for _, kw in ipairs(keywords) do
-                    if string.find(n, kw, 1, true) then return obj end
+                    if string.find(hay, kw, 1, true) then return obj end
                 end
             end
         end
@@ -4797,6 +5088,7 @@ local function unloadScript()
     freezeSaved = nil
     pcall(clearVehicleBoost)
     pcall(unbindFlares)
+    pcall(uninstallRocketAim)
     if silent.create and restorefunction then pcall(restorefunction, silent.create) end
     S.antiAim = false
     if antiAimSaved ~= nil then
@@ -4851,8 +5143,6 @@ local function unloadScript()
     headBoxSaved = {}
     for v, o in pairs(gunSaved) do pcall(function() v.Value = o.base end) end
     gunSaved = {}
-    for v, old in pairs(weaponBoolSaved) do pcall(function() v.Value = old end) end
-    weaponBoolSaved = {}
     for v, old in pairs(staminaSaved) do if v.Parent then pcall(function() v.Value = old end) end end
     staminaSaved = {}
     oxygenSaved = {}
@@ -5548,9 +5838,13 @@ local function buildUI()
 Window = Rayfield:CreateWindow({
     Name = T("War Tycoon | OpenSource Merge v3.0"),
     LoadingTitle = T("正在装配 2026 兼容核心"),
-    LoadingSubtitle = "Silent Aim · Aimbot · ESP · Farm · RPG · HUD",
+    LoadingSubtitle = "ACS Silent Aim · RPG Suite · Instant Hit · ESP · Farm · HUD",
     Theme = "Ocean",
-    ConfigurationSaving = {Enabled = false},
+    ConfigurationSaving = {
+        Enabled = type(writefile) == "function" and type(isfolder) == "function" and type(makefolder) == "function",
+        FolderName = "WT_Merge",
+        FileName = "Config_v3",
+    },
     Discord = {Enabled = false},
     KeySystem = false,
 })
@@ -5589,10 +5883,11 @@ CombatTab:CreateToggle({
 })
 
 CombatTab:CreateButton({
-    Name = T("重新注入 Silent Aim"),
+    Name = T("重新注入瞄准核心（Silent/RPG）"),
     Callback = function()
         local ok = installSilent()
-        if ok then notify("Silent Aim", "注入完成。") else notify("Silent Aim", "注入失败，看 F9 控制台。") end
+        if ok then notify("Aim Core", "注入完成（" .. tostring(silent.mode or "ACS") .. "）。")
+        else notify("Aim Core", "注入失败，看 F9 控制台。") end
     end,
 })
 
@@ -5650,10 +5945,23 @@ CombatTab:CreateSlider({
 CombatTab:CreateSection(T("RPG 与射击强化"))
 
 CombatTab:CreateToggle({
-    Name = T("RPG Auto（自动切 RPG 连发）"),
+    Name = T("RPG Silent Aim（静默锁定）"),
     CurrentValue = S.rpgAuto,
     Flag = "rpgAuto",
-    Callback = function(v) S.rpgAuto = v end,
+    Callback = function(v)
+        S.rpgAuto = v
+        if v then
+            local ok = installSilent()
+            if not ok then notify("RPG", "ACS 注入失败，将使用镜头瞄准兜底。") end
+        end
+    end,
+})
+
+CombatTab:CreateToggle({
+    Name = T("RPG 自动开火"),
+    CurrentValue = S.rpgAutoFire,
+    Flag = "rpgAutoFire",
+    Callback = function(v) S.rpgAutoFire = v end,
 })
 
 CombatTab:CreateSlider({
@@ -5673,9 +5981,64 @@ CombatTab:CreateToggle({
     Callback = function(v) S.rpgVehicles = v end,
 })
 
+CombatTab:CreateSlider({
+    Name = T("RPG FOV"),
+    Range = {30, 900},
+    Increment = 10,
+    Suffix = " px",
+    CurrentValue = S.rpgFov or 300,
+    Flag = "rpgFov",
+    Callback = function(v) S.rpgFov = v end,
+})
+
+CombatTab:CreateSlider({
+    Name = T("RPG 最大距离"),
+    Range = {100, 7000},
+    Increment = 100,
+    Suffix = " studs",
+    CurrentValue = S.rpgMaxDist or 5000,
+    Flag = "rpgMaxDist",
+    Callback = function(v) S.rpgMaxDist = v end,
+})
+
+CombatTab:CreateToggle({
+    Name = T("RPG 弹道预判"),
+    CurrentValue = S.rpgPrediction,
+    Flag = "rpgPrediction",
+    Callback = function(v) S.rpgPrediction = v end,
+})
+
+CombatTab:CreateToggle({
+    Name = T("RPG 秒杀命中（即时爆炸）"),
+    CurrentValue = S.rpgInstant,
+    Flag = "rpgInstant",
+    Callback = function(v) S.rpgInstant = v end,
+})
+
+CombatTab:CreateToggle({
+    Name = T("RPG 仅可见目标"),
+    CurrentValue = S.rpgVisible,
+    Flag = "rpgVisible",
+    Callback = function(v) S.rpgVisible = v end,
+})
+
+CombatTab:CreateToggle({
+    Name = T("RPG 队伍检查"),
+    CurrentValue = S.rpgTeamCheck,
+    Flag = "rpgTeamCheck",
+    Callback = function(v) S.rpgTeamCheck = v end,
+})
+
+CombatTab:CreateToggle({
+    Name = T("Mig-23 火箭静默（S-8）"),
+    CurrentValue = S.rocketAim,
+    Flag = "rocketAim",
+    Callback = function(v) S.rocketAim = v end,
+})
+
 CombatTab:CreateParagraph({
-    Title = T("RPG 参数基准（来自 ota-ux）"),
-    Content = T("伤害 120 / 爆炸半径 12 / 初速 200 / 重力 -20 / 载具伤害 300-500。本脚本只做切枪+瞄准+连发，不改弹道模块。"),
+    Title = T("RPG 参数基准（2026 ACS）"),
+    Content = T("直连 ACS_Framework.Shoot -> CreateBullet：静默锁定 + 弹道预判 + 载具 HeatseekSeat 识别；秒杀命中走 ExplosiveHitDetector。"),
 })
 
 CombatTab:CreateToggle({
@@ -5705,44 +6068,19 @@ CombatTab:CreateToggle({
     end,
 })
 
-CombatTab:CreateToggle({
-    Name = T("Infinite Ammo（无限弹药）"),
-    CurrentValue = S.infAmmo,
-    Flag = "infAmmo",
-    Callback = function(v) S.infAmmo = v end,
-})
-
-CombatTab:CreateSection(T("Gun Mods（Austin/nobulem 主流项）"))
+CombatTab:CreateSection(T("命中强化（2026）"))
 
 CombatTab:CreateToggle({
-    Name = T("Fast Bullets（高速弹）"),
-    CurrentValue = S.fastBullets,
-    Flag = "fastBullets",
-    Callback = function(v) S.fastBullets = v; applyGunMods() end,
-})
-
-CombatTab:CreateToggle({
-    Name = T("Infinite Range（无限射程）"),
-    CurrentValue = S.infRange,
-    Flag = "infRange",
-    Callback = function(v) S.infRange = v; applyGunMods() end,
+    Name = T("Instant Bullets（即时命中）"),
+    CurrentValue = S.instantBullets,
+    Flag = "instantBullets",
+    Callback = function(v)
+        S.instantBullets = v
+        if v then installSilent() end
+    end,
 })
 
 CombatTab:CreateSection(T("2026 主流新增（Blackhawk / gamemodx）"))
-
-CombatTab:CreateToggle({
-    Name = T("Full Auto（全自动开火）"),
-    CurrentValue = S.fullAuto,
-    Flag = "fullAuto",
-    Callback = function(v) S.fullAuto = v; applyWeaponBools() end,
-})
-
-CombatTab:CreateToggle({
-    Name = T("Always Chambered（始终上膛）"),
-    CurrentValue = S.alwaysChambered,
-    Flag = "alwaysChambered",
-    Callback = function(v) S.alwaysChambered = v; applyWeaponBools() end,
-})
 
 CombatTab:CreateToggle({
     Name = T("Skip Friends（自瞄跳过好友）"),
@@ -5786,7 +6124,7 @@ CombatTab:CreateToggle({
 
 CombatTab:CreateDropdown({
     Name = T("Silent Aim 命中部位"),
-    Options = {"Head", "HumanoidRootPart"},
+    Options = {"Head", "UpperTorso", "Torso", "HumanoidRootPart"},
     CurrentOption = {S.silentPart or "Head"},
     Flag = "silentPart",
     Callback = function(opt)
@@ -5826,7 +6164,7 @@ CombatTab:CreateSlider({
 
 CombatTab:CreateDropdown({
     Name = T("Aimbot 命中部位"),
-    Options = {"Head", "HumanoidRootPart"},
+    Options = {"Head", "UpperTorso", "Torso", "HumanoidRootPart"},
     CurrentOption = {S.aimPart or "Head"},
     Flag = "aimPart",
     Callback = function(opt)
@@ -5904,13 +6242,6 @@ CombatTab:CreateSlider({
     CurrentValue = S.rapidRate or 8,
     Flag = "rapidRate",
     Callback = function(v) S.rapidRate = v end,
-})
-
-CombatTab:CreateToggle({
-    Name = T("Auto Reload（低弹量自动换弹）"),
-    CurrentValue = S.autoReload,
-    Flag = "autoReload",
-    Callback = function(v) S.autoReload = v end,
 })
 
 CombatTab:CreateSection(T("Hitbox 进阶"))
@@ -6968,17 +7299,17 @@ MiscTab:CreateButton({
         S.autoDaily = false
         S.aura = false
         S.rpgAuto = false
+        S.rpgAutoFire = false
         S.rpgVehicles = false
+        S.rpgInstant = false
+        S.rocketAim = false
         S.triggerBot = false
         S.rapidFire = false
-        S.autoReload = false
         S.noRecoil = false
         S.noSpread = false
         S.noSway = false
         S.noDrop = false
-        S.fastBullets = false
-        S.infRange = false
-        S.infAmmo = false
+        S.instantBullets = false
         for v, o in pairs(gunSaved) do
             pcall(function() v.Value = o.base end)
         end
@@ -7012,8 +7343,6 @@ MiscTab:CreateButton({
         S.timeOn = false
         S.fullbright = false
         S.camFovOn = false
-        S.fullAuto = false
-        S.alwaysChambered = false
         S.skipFriends = false
         S.silentExtend = false
         S.autoFlares = false
@@ -7035,10 +7364,6 @@ MiscTab:CreateButton({
         clearVehicleBoost()
         for _, h in pairs(npcHighlights) do pcall(function() h:Destroy() end) end
         npcHighlights = {}
-        for v, old in pairs(weaponBoolSaved) do
-            pcall(function() v.Value = old end)
-        end
-        weaponBoolSaved = {}
         for _, h in pairs(weaponHighlights) do pcall(function() h:Destroy() end) end
         weaponHighlights = {}
         if arrowObj then pcall(function() arrowObj:Remove() end) end
@@ -7322,4 +7647,4 @@ if getgenv then
     pcall(function() getgenv().WT_Merge_Unload = unloadScript end)
 end
 
-notify("War Tycoon Merge v3.0", "Loaded / 已加载：ACS Silent Aim、NPC/载具识别、通用工具、6 语言、音乐播放器。")
+notify("War Tycoon Merge v3.0", "Loaded / 已加载：ACS 静默瞄准、RPG 全家桶、即时命中、NPC/载具识别、通用工具、6 语言、音乐播放器。")
