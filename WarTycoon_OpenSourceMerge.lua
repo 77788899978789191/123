@@ -37,6 +37,42 @@ local function connect(signal, fn)
     return trackConnection(signal:Connect(fn))
 end
 
+-- =====================================================================
+-- [2026-12 兼容核心]
+-- 游戏更新后：队伍判定改为 SquadIndex / MG_Team 属性；
+-- 弹道改为 ACS_Client.ACS_Framework.Shoot -> CreateBullet；
+-- 载具使用 CollectionService 的 HeatseekSeat 标签 + Params.VehicleHealth。
+-- =====================================================================
+local CollectionService = game:GetService("CollectionService")
+
+local function isInstance(v)
+    if typeof then return typeof(v) == "Instance" end
+    return type(v) == "userdata"
+end
+
+local function sameTeam(p)
+    if not p or p == LP then return false end
+    local a, b = LP:GetAttribute("SquadIndex"), p:GetAttribute("SquadIndex")
+    if a ~= nil and b ~= nil and a == b then return true end
+    local ta, tb = LP:GetAttribute("MG_Team"), p:GetAttribute("MG_Team")
+    if ta ~= nil and tb ~= nil and ta == tb then return true end
+    if LP.Team ~= nil and p.Team == LP.Team then return true end
+    return false
+end
+
+local npcCache = {}
+
+local function getShellsFolder()
+    return workspace:FindFirstChild("CosmeticShellsFolder")
+end
+
+local function getSeatOccupantPlayer(seat)
+    if seat and seat.Occupant then
+        return Players:GetPlayerFromCharacter(seat.Occupant.Parent)
+    end
+    return nil
+end
+
 if getgenv then
     local okGen, gen = pcall(getgenv)
     if okGen and type(gen) == "table" and type(gen.WT_Merge_Unload) == "function" then
@@ -75,6 +111,7 @@ local S = {
     
     aimbot = false, aimFov = 150, aimTeamCheck = true, aimWhitelist = {},
     aimPart = "Head", aimSmooth = 0, aimWall = false, aimPrediction = 0, aimMaxDist = 1200,
+    aimNpc = true,                                       
     silent = false, silentFov = 300, silentWall = true,   
     silentTeam = false, silentPart = "Head", silentChance = 100, silentPrediction = 0,
     hitboxOn = false, hitboxSize = 2,                    
@@ -84,7 +121,6 @@ local S = {
     infAmmo = false,                                     
     aura = false, auraRadius = 30, auraRate = 0.2, auraTeamCheck = true, auraWeaponOnly = false,  
     rpgAuto = false, rpgRate = 2, rpgVehicles = false,    
-    lockOn = false, rpgSpam = false,                     
     triggerBot = false, triggerFov = 100, triggerRate = 0.15,
     rapidFire = false, rapidRate = 8,
     autoReload = false,
@@ -105,25 +141,25 @@ local S = {
     autoCapture = false,                                 
     autoRebirth = false,                                 
     autoHeal = false, healThreshold = 50,
-    autoArmor = false, autoRepair = false, autoGradient = false,  
+    autoRepair = false, autoGradient = false,  
     autoCrate = false, autoDaily = false,                
     lowGraphic = false,                                  
     
     infJump = false, antiFling = false, freeze = false, antiAfk = false,
     infStamina = false, noOxygen = false, noFall = false, sprintGun = false,
     freecam = false, spectate = false, autoFollow = false, antiRagdoll = false,
+    antiVoid = false, clickTp = false,
     autoQuest = false, autoSpin = false, autoUpgrade = false, autoSell = false,
     joinNotify = false, keepGunWater = false,
     gravityOn = false, gravityScale = 1, timeOn = false, clockTime = 14,
     waypoint = nil,
     
     fullAuto = false, alwaysChambered = false, skipFriends = false,
-    multiTarget = false, multiCount = 3,
-    silentExtend = false, vehicleAim = false, godMode = false, autoFlares = false,
+    silentExtend = false, autoFlares = false,
     weaponEsp = false, espBoxFill = false, espHealthText = false,
     chamsFill = 0.5, chamsOutline = 0, tracerOrigin = "顶部",
-    autoDrones = false, autoSession = false, autoOpenDoors = false, offScreenArrow = false,
-    killAll = false, rage = false, wallbang = false, bhop = false,
+    autoDrones = false, autoOpenDoors = false, offScreenArrow = false,
+    bhop = false,
     vehSpeed = false, vehSpeedValue = 150, vehFly = false,
     antiAim = false, autoEquip = false, espHasGun = false, npcEsp = false,
     uiScale = 1,
@@ -132,6 +168,10 @@ local S = {
 local LANG = "zh"
 local I18N = {
     en = {
+        ["瞄准 NPC（士兵/敌人）"] = "Aim NPCs (soldiers)",
+        ["通用工具"] = "Universal Tools",
+        ["防坠落虚空"] = "Anti-Void",
+        ["Ctrl + 点击传送"] = "Ctrl + Click Teleport",
         ["歌单导入"] = "Playlist Import",
         ["支持网易云歌单/歌曲链接、QQ/酷狗/汽水单曲页，或直接粘贴“歌名 - 歌手”，逗号或换行分隔。"] = "Supports NetEase playlist/song links, QQ/Kugou/Soda song pages, or \"Title - Artist\" lists separated by commas or new lines.",
         ["歌单链接或歌名列表"] = "Playlist link or song list",
@@ -1615,7 +1655,22 @@ local function findMyTycoon()
         for _, t in ipairs(root:GetChildren()) do
             local ok, owner = pcall(function() return t.Owner.Value end)
             if ok and owner == LP then return t end
+            if t:GetAttribute("Owner") == LP.UserId or t:GetAttribute("Owner") == LP.Name then return t end
             if LP.Team and t.Name == LP.Team.Name then return t end
+        end
+    end
+    -- 新版兜底：在 workspace 第一/第二层找带 Essentials 的 Tycoon
+    local function isMine(t)
+        return t:IsA("Model") and t:FindFirstChild("Essentials")
+            and (t.Name == LP.Name or t.Name == LP.DisplayName
+                or t:GetAttribute("Owner") == LP.UserId or t:GetAttribute("Owner") == LP.Name)
+    end
+    for _, root in ipairs(workspace:GetChildren()) do
+        if isMine(root) then return root end
+        if root:IsA("Folder") or root:IsA("Model") then
+            for _, t in ipairs(root:GetChildren()) do
+                if isMine(t) then return t end
+            end
         end
     end
     return nil
@@ -1636,8 +1691,10 @@ end
 
 local function getCash()
     local ls = LP:FindFirstChild("leaderstats")
-    local cash = ls and ls:FindFirstChild("Cash")
+    local cash = ls and (ls:FindFirstChild("Cash") or ls:FindFirstChild("Money"))
     if cash and cash:IsA("ValueBase") then return cash.Value end
+    local attr = LP:GetAttribute("Cash") or LP:GetAttribute("Money")
+    if type(attr) == "number" then return attr end
     return 0
 end
 
@@ -1716,26 +1773,43 @@ onHeartbeat(function()
     local c = getChar()
     local hrp = c and c:FindFirstChild("HumanoidRootPart")
     if S.freeze then
+        if flyBV or flyBG then
+            local hum = c and c:FindFirstChild("Humanoid")
+            if hum then hum.PlatformStand = false end
+        end
         clearFly()
         return
     end
     if S.fly and hrp then
-        if not flyBV or not flyBV.Parent then
+        local hum = c:FindFirstChild("Humanoid")
+        if hum then hum.PlatformStand = true end
+        if not flyBV or flyBV.Parent ~= hrp then
             clearFly()
             flyBV = Instance.new("BodyVelocity")
+            flyBV.Name = "WT_Merge_Fly"
             flyBV.MaxForce = Vector3.new(1e6, 1e6, 1e6)
             flyBV.Parent = hrp
             flyBG = Instance.new("BodyGyro")
+            flyBG.Name = "WT_Merge_FlyGyro"
             flyBG.MaxTorque = Vector3.new(1e6, 1e6, 1e6)
             flyBG.Parent = hrp
         end
-        local dir = Vector3.new(0, 0.1, 0)
-        if UIS:IsKeyDown(Enum.KeyCode.W) then
-            dir = workspace.CurrentCamera.CFrame.LookVector
-        end
-        flyBV.Velocity = dir * math.max(1, S.flySpeed)
-        flyBG.CFrame = workspace.CurrentCamera.CFrame
+        local cam = workspace.CurrentCamera
+        local dir = Vector3.zero
+        if UIS:IsKeyDown(Enum.KeyCode.W) then dir = dir + cam.CFrame.LookVector end
+        if UIS:IsKeyDown(Enum.KeyCode.S) then dir = dir - cam.CFrame.LookVector end
+        if UIS:IsKeyDown(Enum.KeyCode.D) then dir = dir + cam.CFrame.RightVector end
+        if UIS:IsKeyDown(Enum.KeyCode.A) then dir = dir - cam.CFrame.RightVector end
+        if UIS:IsKeyDown(Enum.KeyCode.Space) then dir = dir + Vector3.new(0, 1, 0) end
+        if UIS:IsKeyDown(Enum.KeyCode.LeftControl) then dir = dir - Vector3.new(0, 1, 0) end
+        local speed = math.max(1, S.flySpeed)
+        flyBV.Velocity = dir.Magnitude > 0 and dir.Unit * speed or Vector3.zero
+        flyBG.CFrame = cam.CFrame
     elseif not S.fly then
+        if flyBV or flyBG then
+            local hum = c and c:FindFirstChild("Humanoid")
+            if hum then hum.PlatformStand = false end
+        end
         clearFly()
     end
 end)
@@ -1792,42 +1866,55 @@ end
 local function getAimPosition(partName, fov, teamCheck, wallCheck, maxDist, prediction)
     local cam = workspace.CurrentCamera
     if not cam then return nil end
-    local c = LP.Character
-    if not c then return nil end
+    if not LP.Character then return nil end
     local mouse = UIS:GetMouseLocation()
-    local bestPos, bestScore
     local filter = buildAimFilter()
+    local bestPos, bestScore
+
+    local function consider(part, model)
+        if not part or not part.Parent then return end
+        local spos, onScreen = cam:WorldToViewportPoint(part.Position)
+        local dist = (cam.CFrame.Position - part.Position).Magnitude
+        if (onScreen or fov >= 1e9) and dist <= maxDist then
+            local d = (Vector2.new(spos.X, spos.Y) - mouse).Magnitude
+            if d <= fov then
+                local blocked = wallCheck and not aimVisible(part, cam.CFrame.Position, filter)
+                if not blocked then
+                    local pos = part.Position
+                    if prediction > 0 and part.AssemblyLinearVelocity then
+                        pos = pos + part.AssemblyLinearVelocity * (dist / 500) * prediction
+                    end
+                    if not bestScore or d < bestScore then
+                        bestPos = pos
+                        bestScore = d
+                    end
+                end
+            end
+        end
+    end
 
     for _, p in ipairs(Players:GetPlayers()) do
-        if p ~= LP and p.Character then
-            local sameTeam = (teamCheck and LP.Team ~= nil and p.Team == LP.Team) or isFriendOf(p)
+        if p ~= LP and p.Character and not p.Character:FindFirstChildOfClass("ForceField") then
+            local isSame = (teamCheck and sameTeam(p)) or isFriendOf(p)
             local white = false
             for _, n in ipairs(S.aimWhitelist) do if n == p.Name then white = true break end end
-            if not sameTeam and not white then
+            if not isSame and not white then
                 local part = p.Character:FindFirstChild(partName)
                     or p.Character:FindFirstChild("Head")
                     or p.Character:FindFirstChild("HumanoidRootPart")
                 local hum = p.Character:FindFirstChild("Humanoid")
                 if part and hum and hum.Health > 0 then
-                    local spos, onScreen = cam:WorldToViewportPoint(part.Position)
-                    local dist = (cam.CFrame.Position - part.Position).Magnitude
-                    if (onScreen or fov >= 1e9) and dist <= maxDist then
-                        local d = (Vector2.new(spos.X, spos.Y) - mouse).Magnitude
-                        if d <= fov then
-                            local blocked = wallCheck and not aimVisible(part, cam.CFrame.Position, filter)
-                            if not blocked then
-                                local pos = part.Position
-                                if prediction > 0 then
-                                    pos = pos + part.AssemblyLinearVelocity * (dist / 500) * prediction
-                                end
-                                if not bestScore or d < bestScore then
-                                    bestPos = pos
-                                    bestScore = d
-                                end
-                            end
-                        end
-                    end
+                    consider(part, p.Character)
                 end
+            end
+        end
+    end
+
+    if S.aimNpc then
+        for _, rec in pairs(npcCache) do
+            if rec.model.Parent and rec.hum.Health > 0 and not rec.model:FindFirstChildOfClass("ForceField") then
+                local part = rec.model:FindFirstChild(partName) or rec.head or rec.root
+                consider(part, rec.model)
             end
         end
     end
@@ -1838,9 +1925,7 @@ onRender(function()
     if not S.aimbot then return end
     local cam = workspace.CurrentCamera
     if not cam then return end
-    local rageFov = S.rage and 1e9 or S.aimFov
-    local rageWall = (not S.rage) and S.aimWall
-    local pos = getAimPosition(S.aimPart, rageFov, S.aimTeamCheck, rageWall, S.aimMaxDist, S.aimPrediction)
+    local pos = getAimPosition(S.aimPart, S.aimFov, S.aimTeamCheck, S.aimWall, S.aimMaxDist, S.aimPrediction)
     if pos then
         local goal = CFrame.new(cam.CFrame.Position, pos)
         if S.aimSmooth > 0 then
@@ -1868,9 +1953,9 @@ local function applyESP()
                     h.Parent = p.Character
                     espMap[p] = h
                 end
-                local sameTeam = S.espTeamCheck and LP.Team ~= nil and p.Team == LP.Team
+                local isSame = S.espTeamCheck and sameTeam(p)
                 local hasGun = (not S.espHasGun) or (p.Character:FindFirstChildWhichIsA("Tool") ~= nil)
-                h.Enabled = not sameTeam and hasGun
+                h.Enabled = not isSame and hasGun
                 h.FillColor = S.espColor
                 h.OutlineColor = S.espColor
                 h.FillTransparency = S.chamsFill
@@ -1935,8 +2020,8 @@ onHeartbeat(function()
         if p ~= LP and p.Character then
             local head = p.Character:FindFirstChild("Head")
             if head then
-                local sameTeam = S.headTeamCheck and LP.Team ~= nil and p.Team == LP.Team
-                if S.headHitbox and not sameTeam then
+                local isSame = S.headTeamCheck and sameTeam(p)
+                if S.headHitbox and not isSame then
                     if not headBoxSaved[p] or headBoxSaved[p].char ~= p.Character then
                         headBoxSaved[p] = {
                             char = p.Character,
@@ -1971,7 +2056,7 @@ onHeartbeat(function()
     end
 end)
 
-local silent = {installed = false, old = nil}
+local silent = {installed = false, mode = nil, create = nil, original = nil, character = nil, shots = 0, assisted = 0}
 
 local rp = RaycastParams.new()
 rp.FilterType = Enum.RaycastFilterType.Exclude
@@ -1981,8 +2066,12 @@ local function buildRayFilter()
     local f = {}
     local c = LP.Character
     if c then table.insert(f, c) end
+    local cam = workspace.CurrentCamera
+    if cam then table.insert(f, cam) end
     local lps = workspace:FindFirstChild("LocalPartStorage")
     if lps then table.insert(f, lps) end
+    local shells = getShellsFolder()
+    if shells then table.insert(f, shells) end
     local gs = workspace:FindFirstChild("Game Systems")
     if gs then
         for _, name in ipairs({
@@ -2012,112 +2101,268 @@ local function getSilentTarget(origin)
     if not S.silent then return nil end
     if S.silentChance < 100 and math.random(1, 100) > S.silentChance then return nil end
     local cam = workspace.CurrentCamera
+    if not cam then return nil end
     local center
     if UIS.TouchEnabled and not UIS.KeyboardEnabled and not UIS.MouseEnabled then
         center = Vector2.new(cam.ViewportSize.X / 2, cam.ViewportSize.Y / 2)
     else
         center = UIS:GetMouseLocation()
     end
+    local allowAll = S.silentExtend
+    local best, bestDist = nil, (allowAll and 1e9 or S.silentFov)
 
-    local cPart, cDist = nil, (S.silentExtend and 1e9 or S.silentFov)
+    local function consider(part, model)
+        if not part or not part.Parent then return end
+        local pos, onScreen = cam:WorldToViewportPoint(part.Position)
+        if not (onScreen or allowAll) then return end
+        local d = (Vector2.new(pos.X, pos.Y) - center).Magnitude
+        if d >= bestDist then return end
+        local chosen = part
+        if S.silentWall then
+            local visible, hitPart = isVisible(part, origin)
+            if not visible then
+                local root = model and (model.PrimaryPart or model:FindFirstChild("HumanoidRootPart"))
+                if root then visible, hitPart = isVisible(root, origin) end
+            end
+            if not visible then return end
+            if hitPart then chosen = hitPart end
+        end
+        best, bestDist = chosen, d
+    end
 
     for _, p in ipairs(Players:GetPlayers()) do
         if p ~= LP and p.Character then
             local c = p.Character
             local hum = c:FindFirstChild("Humanoid")
-            local sameTeam = (S.silentTeam and LP.Team ~= nil and p.Team == LP.Team) or isFriendOf(p)
-            if c:FindFirstChildOfClass("ForceField") or sameTeam then
-                
-            elseif hum and hum.Health > 0 then
+            local isSame = (S.silentTeam and sameTeam(p)) or isFriendOf(p)
+            if not c:FindFirstChildOfClass("ForceField") and not isSame and hum and hum.Health > 0 then
                 local tPart = c:FindFirstChild(S.silentPart)
                     or c:FindFirstChild("Head")
                     or c.PrimaryPart
                     or c:FindFirstChild("HumanoidRootPart")
-                if tPart then
-                    local pos, onScreen = cam:WorldToViewportPoint(tPart.Position)
-                    if onScreen or S.silentExtend then
-                        if S.silentWall then
-                            local visible, hitPart = isVisible(tPart, origin)
-                            if not visible then
-                                visible, hitPart = isVisible(c.PrimaryPart or c:FindFirstChild("HumanoidRootPart"), origin)
-                            end
-                            if not visible then
-                                tPart = nil
-                            elseif hitPart then
-                                tPart = hitPart
-                            end
-                        end
-                        if tPart then
-                            local d = (Vector2.new(pos.X, pos.Y) - center).Magnitude
-                            if d < cDist then
-                                cPart = tPart
-                                cDist = d
-                            end
-                        end
-                    end
-                end
+                consider(tPart, c)
             end
         end
     end
-    return cPart
+
+    if S.aimNpc then
+        for _, rec in pairs(npcCache) do
+            if rec.model.Parent and rec.hum.Health > 0 and not rec.model:FindFirstChildOfClass("ForceField") then
+                consider(rec.model:FindFirstChild(S.silentPart) or rec.head or rec.root, rec.model)
+            end
+        end
+    end
+    return best
 end
 
-local function installSilent()
-    if silent.installed then return true end
-    if not hookfunction or not newcclosure then
-        notify("Silent Aim", "执行器缺少 hookfunction/newcclosure，无法注入。")
-        return false
+local function getUpvalueList(fn)
+    if debug and debug.getupvalues then
+        local ok, ups = pcall(debug.getupvalues, fn)
+        if ok and type(ups) == "table" then return ups end
     end
+    return nil
+end
 
+local function firstUpvalue(ups, test)
+    if not ups then return nil end
+    for _, v in pairs(ups) do
+        local ok, res = pcall(test, v)
+        if ok and res then return v end
+    end
+    return nil
+end
+
+local function functionName(fn)
+    if debug and debug.info then
+        local ok, name = pcall(debug.info, fn, "n")
+        if ok then return name end
+    end
+    return nil
+end
+
+-- 新版 ACS：ACS_Client.ACS_Framework -> getsenv(Shoot) -> upvalue[14] = CreateBullet
+local function resolveACS()
+    local c = LP.Character
+    local client = c and c:FindFirstChild("ACS_Client")
+    local framework = client and client:FindFirstChild("ACS_Framework")
+    if not framework or not getsenv then return nil end
+    local ok, env = pcall(getsenv, framework)
+    if not ok or type(env) ~= "table" or type(env.Shoot) ~= "function" then return nil end
+    local shootUps = getUpvalueList(env.Shoot)
+    local create = firstUpvalue(shootUps, function(v)
+        return type(v) == "function" and functionName(v) == "CreateBullet"
+    end)
+    if not create and shootUps then create = shootUps[14] end
+    if type(create) ~= "function" then return nil end
+    if not getUpvalueList(create) then return nil end
+    return {create = create, shoot = env.Shoot, character = c}
+end
+
+local function planACSShot(acs, ads)
+    if acs.character ~= LP.Character then return nil end
+    -- 每次射击重新读取 upvalue，切枪后 config/tool 不会过期
+    local ups = getUpvalueList(acs.create)
+    if not ups then return nil end
+    local config = firstUpvalue(ups, function(v)
+        return type(v) == "table" and (v.Type == "Gun" or v.Type == "Launcher")
+    end)
+    local tool = firstUpvalue(ups, function(v)
+        return isInstance(v) and v:IsA("Tool")
+    end)
+    local serializer = firstUpvalue(ups, function(v)
+        return type(v) == "table" and type(v.ToArray) == "function"
+    end)
+    local events = firstUpvalue(ups, function(v)
+        return isInstance(v) and v:FindFirstChild("ServerBullet") ~= nil
+    end)
+    local shootModule = firstUpvalue(ups, function(v)
+        return type(v) == "table" and type(v.fire) == "function"
+    end)
+    if type(config) ~= "table" or not tool or not tool.Parent or not serializer or not events then
+        return nil
+    end
+    if config.Type ~= "Gun" then return nil end
+    if config.CustomShellType and config.CustomShellType ~= "Bullet" then return nil end
+    local cam = workspace.CurrentCamera
+    if not cam then return nil end
+    local origin
+    if ads then
+        origin = cam.CFrame.Position
+    else
+        local shootUps = getUpvalueList(acs.shoot)
+        local viewmodel = shootUps and shootUps[2]
+        local handle = viewmodel and viewmodel:FindFirstChild("Handle")
+        local muzzle = handle and handle:FindFirstChild("Muzzle")
+        origin = muzzle and muzzle.WorldCFrame.Position or cam.CFrame.Position
+    end
+    local target = getSilentTarget(origin)
+    if not target then return nil end
+    local speed = tonumber(config.MuzzleVelocity) or tonumber(config.ShellSpeed) or 400
+    local maxDist = tonumber(config.ShellMaxDist) or 7000
+    local dist = (target.Position - origin).Magnitude
+    if dist < 0.01 or dist > maxDist then return nil end
+    local direction = target.Position - origin
+    if S.silentPrediction > 0 and target.AssemblyLinearVelocity then
+        direction = direction + target.AssemblyLinearVelocity * (dist / math.max(speed, 1)) * S.silentPrediction
+    end
+    direction = direction.Unit
+    local data = {
+        weaponName = tool.Name,
+        bulletID = LP.Name .. tostring(LP.UserId) .. tostring(math.floor(tick() * 1000)) .. tostring(math.random(111, 999)),
+        maxPenetrationCount = config.maxPenetrationCount or 3,
+        currentPenetrationCount = 0,
+        penetrationMultiplier = config.penetrationMultiplier or 0.8,
+        shellType = "Bullet",
+        shellName = config.CustomShellName or "Bullet",
+        localShellName = ads and "Invisible" or (config.CustomShellName or "Bullet"),
+        shellSpeed = speed,
+        shellMaxDist = maxDist,
+        filterDescendants = {acs.character},
+        origin = origin,
+    }
+    return {
+        origin = origin, direction = direction, data = data, shoot = shootModule,
+        serializer = serializer, events = events,
+    }
+end
+
+local function fireACS(acs, shot)
+    local ev = shot.events and shot.events:FindFirstChild("ServerBullet")
+    if not ev or not shot.serializer or type(shot.serializer.ToArray) ~= "function" then return false end
+    return pcall(function()
+        if shot.shoot and type(shot.shoot.fire) == "function" then
+            shot.shoot.fire(LP, shot.origin, shot.direction, shot.data)
+        end
+        ev:FireServer(shot.origin, shot.direction, shot.serializer.ToArray(shot.data))
+    end)
+end
+
+local function installLegacySilent()
     local bfs = RS:FindFirstChild("BulletFireSystem")
     local fast = bfs and bfs:FindFirstChild("FastCastRedux")
     local active = fast and fast:FindFirstChild("ActiveCast")
-    if not active then
-        notify("Silent Aim", "未找到 BulletFireSystem.FastCastRedux.ActiveCast（游戏版本可能已更新）。")
-        return false
-    end
-
+    if not active then return false end
     local ok, ac = pcall(require, active)
-    if not ok or type(ac) ~= "table" then
-        notify("Silent Aim", "ActiveCast 模块 require 失败，静默瞄准不可用。")
-        return false
-    end
-
+    if not ok or type(ac) ~= "table" then return false end
     local newFn = rawget(ac, "new")
-    if type(newFn) ~= "function" then
-        notify("Silent Aim", "ActiveCast.new 不是函数，静默瞄准不可用。")
-        return false
-    end
-
+    if type(newFn) ~= "function" then return false end
     local old
-    local okHook, err = pcall(function()
+    local okHook = pcall(function()
         old = hookfunction(newFn, newcclosure(function(self, origin, direction, velocity, ...)
             if not S.silent then
                 return old(self, origin, direction, velocity, ...)
             end
             local target = getSilentTarget(origin)
             if target then
+                silent.shots = (silent.shots or 0) + 1
                 local pos = target.Position
                 if S.silentPrediction > 0 then
                     local dist = (pos - origin).Magnitude
                     pos = pos + target.AssemblyLinearVelocity * (dist / 500) * S.silentPrediction
                 end
                 local dir = pos - origin
+                silent.assisted = (silent.assisted or 0) + 1
                 return old(self, origin, dir, dir.Unit * 9e9, ...)
             end
             return old(self, origin, direction, velocity, ...)
         end))
     end)
+    if not okHook then return false end
+    silent.original = old
+    silent.mode = "FastCast"
+    silent.installed = true
+    silent.character = LP.Character
+    return true
+end
 
-    if not okHook then
-        notify("Silent Aim", "hook 注入失败：" .. tostring(err))
+local function installSilent()
+    if not hookfunction or not newcclosure then
+        notify("Silent Aim", "执行器缺少 hookfunction/newcclosure，无法注入。")
         return false
     end
 
-    silent.old = old
-    silent.installed = true
-    return true
+    local acs = resolveACS()
+    if acs then
+        if silent.installed and silent.mode == "ACS" and silent.create == acs.create
+            and silent.character == LP.Character then
+            return true
+        end
+        if silent.create then pcall(restorefunction, silent.create) end
+        local original
+        local okHook, err = pcall(function()
+            original = hookfunction(acs.create, newcclosure(function(ads)
+                if not S.silent or acs.character ~= LP.Character then
+                    return original(ads)
+                end
+                silent.shots = (silent.shots or 0) + 1
+                local ok, shot = pcall(planACSShot, acs, ads)
+                if not ok or not shot then return original(ads) end
+                if not fireACS(acs, shot) then return original(ads) end
+                silent.assisted = (silent.assisted or 0) + 1
+                return nil
+            end))
+        end)
+        if okHook then
+            silent.installed = true
+            silent.mode = "ACS"
+            silent.create = acs.create
+            silent.original = original
+            silent.character = LP.Character
+            return true
+        end
+        notify("Silent Aim", "ACS 注入失败，回退旧版 FastCast：" .. tostring(err))
+    end
+
+    if installLegacySilent() then return true end
+    notify("Silent Aim", "未找到 ACS_Framework.Shoot 或旧版 ActiveCast，静默瞄准不可用。")
+    return false
 end
+
+task.spawn(function()
+    while ScriptAlive and task.wait(2) do
+        if S.silent then pcall(installSilent) end
+    end
+end)
 
 task.spawn(function()
     while ScriptAlive and task.wait(1) do
@@ -2130,7 +2375,7 @@ task.spawn(function()
                 for _, bag in ipairs(bags) do
                     for _, tool in ipairs(bag:GetChildren()) do
                         if tool:IsA("Tool") then
-                            local settings = tool:FindFirstChild("Settings")
+                            local settings = tool:FindFirstChild("ACS_Settings") or tool:FindFirstChild("Settings")
                             if settings then
                                 pcall(function()
                                     local s = require(settings)
@@ -2319,6 +2564,7 @@ task.spawn(function()
     end
 end)
 
+local lastArmorPick = 0
 task.spawn(function()
     while ScriptAlive and task.wait(3) do
         if S.autoPick then
@@ -2327,7 +2573,20 @@ task.spawn(function()
                 local ess = t:FindFirstChild("Essentials")
                 if ess then
                     local armor = findArmor(ess, S.armorTier)
-                    if armor then touch(armor) end
+                    local hrp = getHRP()
+                    if armor and hrp and (armor.Position - hrp.Position).Magnitude > 8 then
+                        if os.clock() - lastArmorPick > 15 then
+                            lastArmorPick = os.clock()
+                            local old = hrp.CFrame
+                            hrp.CFrame = armor.CFrame + Vector3.new(0, 3, 0)
+                            task.wait(0.4)
+                            touch(armor)
+                            task.wait(0.3)
+                            hrp.CFrame = old
+                        end
+                    elseif armor then
+                        touch(armor)
+                    end
                 end
                 for _, folderName in ipairs({"Weapons", "Essentials"}) do
                     local folder = t:FindFirstChild(folderName)
@@ -2351,7 +2610,10 @@ task.spawn(function()
             if pts then
                 for _, p in ipairs(pts:GetChildren()) do
                     local status = p:FindFirstChild("Status")
-                    if status and status:IsA("ValueBase") and LP.Team and status.Value ~= LP.Team.Name then
+                    local mine = LP:GetAttribute("MG_Team") or LP:GetAttribute("SquadIndex")
+                        or (LP.Team and LP.Team.Name)
+                    local targetTeam = p:GetAttribute("MG_Team") or (status and status.Value)
+                    if mine ~= nil and tostring(targetTeam) ~= tostring(mine) then
                         local root = p:FindFirstChild("Root") or p:FindFirstChildWhichIsA("BasePart")
                         if root then
                             local hrp = getHRP()
@@ -2386,8 +2648,8 @@ onHeartbeat(function()
             local head = p.Character:FindFirstChild("Head")
             local hum = p.Character:FindFirstChild("Humanoid")
             if head and hum and hum.Health > 0 then
-                local sameTeam = S.auraTeamCheck and LP.Team ~= nil and p.Team == LP.Team
-                if not sameTeam then
+                local isSame = S.auraTeamCheck and sameTeam(p)
+                if not isSame then
                     local d = (head.Position - hrp.Position).Magnitude
                     if d <= S.auraRadius and (not bestD or d < bestD) then
                         target = head
@@ -2419,7 +2681,9 @@ end)
 
 local function isRPG(tool)
     local n = string.lower(tool.Name)
-    return string.find(n, "rpg") or string.find(n, "rocket") or string.find(n, "launcher") or string.find(n, "bazooka")
+    return string.find(n, "rpg") or string.find(n, "rocket") or string.find(n, "launcher")
+        or string.find(n, "bazooka") or string.find(n, "stinger") or string.find(n, "javelin")
+        or string.find(n, "missile")
 end
 
 local function findRPG()
@@ -2436,21 +2700,68 @@ local function findRPG()
     return nil
 end
 
+-- =====================================================================
+-- [2026 载具识别] HeatseekSeat 标签 + Params.VehicleHealth
+-- =====================================================================
+local function getMyVehicle()
+    local c = LP.Character
+    local h = c and c:FindFirstChild("Humanoid")
+    local seat = h and h.SeatPart
+    return seat and seat:FindFirstAncestorOfClass("Model") or nil
+end
+
+local function getVehicleRecords()
+    local out = {}
+    local seen = {}
+    for _, seat in ipairs(CollectionService:GetTagged("HeatseekSeat")) do
+        local model = seat:FindFirstAncestorOfClass("Model")
+        if model and not seen[model] then
+            local params = model:FindFirstChild("Params")
+            local hp = params and params:FindFirstChild("VehicleHealth")
+            if not hp or (hp:IsA("ValueBase") and hp.Value > 0) then
+                seen[model] = true
+                out[#out + 1] = {
+                    model = model, seat = seat, health = hp,
+                    root = model.PrimaryPart or seat,
+                    player = getSeatOccupantPlayer(seat),
+                }
+            end
+        end
+    end
+    return out
+end
+
 local function getVehicleTarget()
-    local gs = workspace:FindFirstChild("Game Systems")
     local hrp = getHRP()
-    if not gs or not hrp then return nil end
+    if not hrp then return nil end
+    local best, bestD
+    local myVehicle = getMyVehicle()
+    for _, rec in ipairs(getVehicleRecords()) do
+        if rec.model ~= myVehicle and rec.root and rec.root.Parent then
+            if not (rec.player and sameTeam(rec.player)) then
+                local d = (rec.root.Position - hrp.Position).Magnitude
+                if (not bestD or d < bestD) and d < 900 then
+                    best = rec.root
+                    bestD = d
+                end
+            end
+        end
+    end
+    if best then return best end
+
+    -- 旧版兼容：Game Systems 各载具目录
+    local gs = workspace:FindFirstChild("Game Systems")
+    if not gs then return nil end
     local names = {
         "Gunship Workspace", "Plane Workspace", "Tank Workspace", "Boat Workspace",
         "Drone Workspace", "Helicopter Workspace", "RC Workspace", "Vehicle Workspace",
         "Hovercraft Workspace", "Submarine Workspace",
     }
-    local best, bestD
     for _, name in ipairs(names) do
         local folder = gs:FindFirstChild(name)
         if folder then
             for _, model in ipairs(folder:GetChildren()) do
-                if model:IsA("Model") then
+                if model:IsA("Model") and model ~= myVehicle then
                     local part = model.PrimaryPart or model:FindFirstChildWhichIsA("BasePart")
                     if part then
                         local d = (part.Position - hrp.Position).Magnitude
@@ -2487,7 +2798,7 @@ task.spawn(function()
                         if p ~= LP and p.Character then
                             local head = p.Character:FindFirstChild("Head")
                             local hum = p.Character:FindFirstChild("Humanoid")
-                            if head and hum and hum.Health > 0 and not (LP.Team and p.Team == LP.Team) then
+                            if head and hum and hum.Health > 0 and not sameTeam(p) then
                                 local d = (head.Position - hrp.Position).Magnitude
                                 if (not bestD or d < bestD) and d < 500 then
                                     target = head
@@ -2506,109 +2817,6 @@ task.spawn(function()
                 notify("RPG Auto", "背包里没有 RPG/Rocket/Launcher 类武器，请先购买或拾取。")
             end
             task.wait(rate)
-        end
-    end
-end)
-
-local function isMissile(tool)
-    local n = string.lower(tool.Name)
-    return string.find(n, "stinger") or string.find(n, "javelin") or string.find(n, "missile") or string.find(n, "lock")
-end
-
-local function findMissile()
-    local c = getChar()
-    if not c then return nil end
-    local equipped = c:FindFirstChildWhichIsA("Tool")
-    if equipped and isMissile(equipped) then return equipped end
-    local bp = LP:FindFirstChild("Backpack")
-    if bp then
-        for _, t in ipairs(bp:GetChildren()) do
-            if t:IsA("Tool") and isMissile(t) then return t end
-        end
-    end
-    return nil
-end
-
-task.spawn(function()
-    local warned = false
-    while ScriptAlive and task.wait(0.2) do
-        if S.lockOn then
-            local tool = findMissile()
-            if tool then
-                local c = getChar()
-                if c and tool.Parent ~= c then
-                    pcall(function() c.Humanoid:EquipTool(tool) end)
-                    task.wait(0.2)
-                end
-                local target
-                if S.rpgVehicles then target = getVehicleTarget() end
-                local hrp = getHRP()
-                if not target and hrp then
-                    local bestD
-                    for _, p in ipairs(Players:GetPlayers()) do
-                        if p ~= LP and p.Character then
-                            local head = p.Character:FindFirstChild("Head")
-                            local hum = p.Character:FindFirstChild("Humanoid")
-                            if head and hum and hum.Health > 0 and not (LP.Team and p.Team == LP.Team) then
-                                local d = (head.Position - hrp.Position).Magnitude
-                                if (not bestD or d < bestD) and d < 700 then target = head; bestD = d end
-                            end
-                        end
-                    end
-                end
-                if target then
-                    local cam = workspace.CurrentCamera
-                    if cam then cam.CFrame = CFrame.new(cam.CFrame.Position, target.Position) end
-                    pcall(function() tool:Activate() end)
-                    warned = false
-                elseif not warned then
-                    warned = true
-                    notify("Lock-On", "没有可锁定目标（700 studs 内）。")
-                end
-            elseif not warned then
-                warned = true
-                notify("Lock-On", "背包里没有 Stinger/Javelin/Missile。")
-            end
-            task.wait(math.max(0.1, 1 / math.max(0.1, S.rpgRate)))
-        end
-    end
-end)
-
-task.spawn(function()
-    local warned = false
-    while ScriptAlive and task.wait(0.35) do
-        if S.rpgSpam then
-            local tool = findRPG()
-            if tool then
-                local c = getChar()
-                if c and tool.Parent ~= c then
-                    pcall(function() c.Humanoid:EquipTool(tool) end)
-                    task.wait(0.25)
-                end
-                local hrp = getHRP()
-                if hrp then
-                    local fired = false
-                    for _, p in ipairs(Players:GetPlayers()) do
-                        if p ~= LP and p.Character then
-                            local head = p.Character:FindFirstChild("Head")
-                            local hum = p.Character:FindFirstChild("Humanoid")
-                            if head and hum and hum.Health > 0 and not (LP.Team and p.Team == LP.Team)
-                                and (head.Position - hrp.Position).Magnitude < 700 then
-                                local cam = workspace.CurrentCamera
-                                if cam then cam.CFrame = CFrame.new(cam.CFrame.Position, head.Position) end
-                                pcall(function() tool:Activate() end)
-                                fired = true
-                                task.wait(0.08)
-                            end
-                        end
-                    end
-                    if fired then warned = false
-                    elseif not warned then warned = true; notify("RPG Spam", "700 studs 内没有敌人。") end
-                end
-            elseif not warned then
-                warned = true
-                notify("RPG Spam", "背包里没有 RPG/Rocket/Launcher。")
-            end
         end
     end
 end)
@@ -2685,7 +2893,7 @@ local function helpAlly()
             local h = p.Character:FindFirstChild("Humanoid")
             local his = p.Character:FindFirstChild("HumanoidRootPart")
             if h and his and h.Health > 0 and h.Health / h.MaxHealth < 0.45 then
-                if not (LP.Team and p.Team ~= LP.Team) then
+                if not sameTeam(p) then
                     local d = (his.Position - hrp.Position).Magnitude
                     if not bestD or d < bestD then best = his; bestD = d end
                 end
@@ -2704,7 +2912,7 @@ local function helpAlly()
 end
 
 local function repairBase()
-    local base = workspace:FindFirstChild("Base") or workspace:FindFirstChild("PlayerBase")
+    local base = findMyTycoon() or workspace:FindFirstChild("Base") or workspace:FindFirstChild("PlayerBase")
     if not base then notify("基地维修", "找不到 Base。") return end
     local hrp = getHRP()
     if not hrp then return end
@@ -2805,9 +3013,9 @@ local function updateDrawESP()
             local head = c:FindFirstChild("Head")
             local hrp = c:FindFirstChild("HumanoidRootPart")
             local hum = c:FindFirstChild("Humanoid")
-            local sameTeam = S.espTeamCheck and LP.Team ~= nil and p.Team == LP.Team
+            local isSame = S.espTeamCheck and sameTeam(p)
             local hasGun = (not S.espHasGun) or (c:FindFirstChildWhichIsA("Tool") ~= nil)
-            if head and hrp and hum and hum.Health > 0 and not sameTeam and hasGun then
+            if head and hrp and hum and hum.Health > 0 and not isSame and hasGun then
                 local hpos, hon = cam:WorldToViewportPoint(head.Position + Vector3.new(0, 0.8, 0))
                 local fpos, fon = cam:WorldToViewportPoint(hrp.Position - Vector3.new(0, 2.8, 0))
                 local dist = (cam.CFrame.Position - head.Position).Magnitude
@@ -2927,19 +3135,6 @@ onHeartbeat(function()
     end
 end)
 
-local lastGod = 0
-onHeartbeat(function()
-    local now = os.clock()
-    if now - lastGod < 0.2 then return end
-    lastGod = now
-    if not S.godMode then return end
-    local c = getChar()
-    local h = c and c:FindFirstChild("Humanoid")
-    if h and h.Health > 0 and h.MaxHealth > 0 and h.Health < h.MaxHealth then
-        pcall(function() h.Health = h.MaxHealth end)
-    end
-end)
-
 local function scanWorkspace(fn)
     local myChar = LP.Character
     for _, a in ipairs(workspace:GetChildren()) do
@@ -2955,108 +3150,84 @@ local function scanWorkspace(fn)
     end
 end
 
-local function findToolByKeyword(keys)
-    local bags = {}
-    local c = getChar()
-    if c then table.insert(bags, c) end
-    local bp = LP:FindFirstChild("Backpack")
-    if bp then table.insert(bags, bp) end
-    for _, bag in ipairs(bags) do
-        for _, t in ipairs(bag:GetChildren()) do
-            if t:IsA("Tool") then
-                local n = string.lower(t.Name)
-                for _, k in ipairs(keys) do
-                    if string.find(n, k, 1, true) then return t end
+-- NPC 缓存：新版 War Tycoon 的敌兵是 workspace 内的 Humanoid（非 Player）
+task.spawn(function()
+    while ScriptAlive and task.wait(2) do
+        local fresh = {}
+        local function add(hum)
+            local model = hum.Parent
+            if not model or not model:IsA("Model") or model == LP.Character then return end
+            if Players:GetPlayerFromCharacter(model) then return end
+            if hum.Health <= 0 then return end
+            local head = model:FindFirstChild("Head")
+            local root = model:FindFirstChild("HumanoidRootPart")
+            if head and root and not root.Anchored then
+                fresh[model] = {model = model, hum = hum, head = head, root = root}
+            end
+        end
+        local okQuery, list = pcall(function() return workspace:QueryDescendants("Humanoid") end)
+        if okQuery and type(list) == "table" then
+            for _, hum in ipairs(list) do
+                if hum:IsA("Humanoid") then add(hum) end
+            end
+        else
+            local visit
+            visit = function(obj, depth)
+                if depth > 3 then return end
+                local hum = obj:FindFirstChildOfClass("Humanoid")
+                if hum then add(hum) end
+                for _, child in ipairs(obj:GetChildren()) do
+                    if child:IsA("Model") or child:IsA("Folder") then visit(child, depth + 1) end
                 end
             end
+            for _, obj in ipairs(workspace:GetChildren()) do
+                if obj:IsA("Model") or obj:IsA("Folder") then visit(obj, 1) end
+            end
+        end
+        npcCache = fresh
+    end
+end)
+
+-- [2026 Auto Flares] 监听载具 RocketEvent（Locking / IncomingProjectile），
+-- 走官方 FlareEvent，遵守 25 秒冷却与机身 Flares 状态。
+local flarePlane, flareEvents, flareRemote, flareLast = nil, {}, nil, 0
+local function unbindFlares()
+    for _, conn in ipairs(flareEvents) do pcall(function() conn:Disconnect() end) end
+    flareEvents = {}
+    flarePlane, flareRemote = nil, nil
+end
+
+local function bindFlares()
+    local model = getMyVehicle()
+    if model ~= flarePlane then
+        unbindFlares()
+        flarePlane = model
+        if not model then return end
+        local net = model:FindFirstChild("Networking")
+        local rocket = net and net:FindFirstChild("RocketEvent")
+        flareRemote = net and net:FindFirstChild("FlareEvent")
+        if rocket and rocket:IsA("RemoteEvent") then
+            flareEvents[#flareEvents + 1] = rocket.OnClientEvent:Connect(function(kind)
+                if not S.autoFlares then return end
+                if kind ~= "IncomingProjectile" and kind ~= "Locking" then return end
+                if os.clock() - flareLast < 26 then return end
+                if model:GetAttribute("Flares") then return end
+                local remote = flareRemote
+                if not remote or not remote:IsA("RemoteEvent") then return end
+                flareLast = os.clock()
+                pcall(function() remote:FireServer() end)
+                notify("Auto Flares", "检测到 " .. tostring(kind) .. "，已释放热诱弹。")
+            end)
         end
     end
 end
 
-local lastFlare = 0
 task.spawn(function()
-    while ScriptAlive and task.wait(0.35) do
-        if S.autoFlares and os.clock() - lastFlare > 3 then
-            local hrp = getHRP()
-            if hrp then
-                local incoming = false
-                scanWorkspace(function(obj)
-                    if not incoming and obj:IsA("BasePart") then
-                        local n = string.lower(obj.Name)
-                        if string.find(n, "missile", 1, true) or string.find(n, "rocket", 1, true) then
-                            if (obj.Position - hrp.Position).Magnitude <= 600 then
-                                incoming = true
-                            end
-                        end
-                    end
-                end)
-                if incoming then
-                    local flare = findToolByKeyword({"flare", "countermeasure", "chaff"})
-                    local h = getChar() and getChar():FindFirstChild("Humanoid")
-                    if flare and h then
-                        pcall(function() h:EquipTool(flare) end)
-                        task.wait(0.1)
-                        pcall(function() flare:Activate() end)
-                        lastFlare = os.clock()
-                        notify("Auto Flares", "检测到来袭导弹，已释放热诱弹。")
-                    end
-                end
-            end
-        end
-    end
-end)
-
-task.spawn(function()
-    while ScriptAlive and task.wait(0.2) do
-        if S.vehicleAim then
-            local c = getChar()
-            local h = c and c:FindFirstChild("Humanoid")
-            local seat = h and h.SeatPart
-            local veh = seat and seat.Parent
-            local tool = veh and veh:FindFirstChildWhichIsA("Tool")
-            if tool then
-                local target = getAimPosition("Head", 1e9, true, false, 1500, 0)
-                if target then
-                    pcall(function()
-                        workspace.CurrentCamera.CFrame = CFrame.new(workspace.CurrentCamera.CFrame.Position, target)
-                        tool:Activate()
-                    end)
-                end
-            end
-        end
-    end
-end)
-
-task.spawn(function()
-    while ScriptAlive and task.wait(0.25) do
-        if S.multiTarget then
-            local c = getChar()
-            local tool = c and c:FindFirstChildWhichIsA("Tool")
-            local hrp = c and c:FindFirstChild("HumanoidRootPart")
-            if tool and hrp then
-                local list = {}
-                for _, p in ipairs(Players:GetPlayers()) do
-                    if p ~= LP and p.Character then
-                        local head = p.Character:FindFirstChild("Head")
-                        local hum = p.Character:FindFirstChild("Humanoid")
-                        local sameTeam = LP.Team ~= nil and p.Team == LP.Team
-                        if head and hum and hum.Health > 0 and not sameTeam and not isFriendOf(p) then
-                            local d = (head.Position - hrp.Position).Magnitude
-                            if d <= 700 then table.insert(list, {pos = head.Position, d = d}) end
-                        end
-                    end
-                end
-                table.sort(list, function(a, b) return a.d < b.d end)
-                local n = math.min(#list, math.floor(S.multiCount))
-                for i = 1, n do
-                    local item = list[i]
-                    pcall(function()
-                        workspace.CurrentCamera.CFrame = CFrame.new(workspace.CurrentCamera.CFrame.Position, item.pos)
-                        tool:Activate()
-                    end)
-                    task.wait(0.05)
-                end
-            end
+    while ScriptAlive and task.wait(1) do
+        if S.autoFlares then
+            pcall(bindFlares)
+        elseif flarePlane then
+            unbindFlares()
         end
     end
 end)
@@ -3184,8 +3355,8 @@ onRender(function()
             if p ~= LP and p.Character then
                 local head = p.Character:FindFirstChild("Head")
                 local hum = p.Character:FindFirstChild("Humanoid")
-                local sameTeam = S.espTeamCheck and LP.Team ~= nil and p.Team == LP.Team
-                if head and hum and hum.Health > 0 and not sameTeam then
+                local isSame = S.espTeamCheck and sameTeam(p)
+                if head and hum and hum.Health > 0 and not isSame then
                     local _, on = cam:WorldToViewportPoint(head.Position)
                     local d = (cam.CFrame.Position - head.Position).Magnitude
                     if not on and d < bestDist and d <= 2000 then
@@ -3234,52 +3405,6 @@ task.spawn(function()
         elseif next(npcHighlights) ~= nil then
             for _, h in pairs(npcHighlights) do pcall(function() h:Destroy() end) end
             npcHighlights = {}
-        end
-    end
-end)
-
-local function killAll()
-    local c = getChar()
-    local tool = c and c:FindFirstChildWhichIsA("Tool")
-    local hrp = c and c:FindFirstChild("HumanoidRootPart")
-    if not tool or not hrp then
-        notify("Kill All", "需要先手持武器。")
-        return
-    end
-    local n = 0
-    for _, p in ipairs(Players:GetPlayers()) do
-        if p ~= LP and p.Character then
-            local head = p.Character:FindFirstChild("Head")
-            local hum = p.Character:FindFirstChild("Humanoid")
-            local sameTeam = LP.Team ~= nil and p.Team == LP.Team
-            if head and hum and hum.Health > 0 and not sameTeam and not isFriendOf(p)
-                and (head.Position - hrp.Position).Magnitude <= 1200 then
-                pcall(function()
-                    workspace.CurrentCamera.CFrame = CFrame.new(workspace.CurrentCamera.CFrame.Position, head.Position)
-                    tool:Activate()
-                end)
-                n = n + 1
-                task.wait(0.05)
-            end
-        end
-    end
-    notify("Kill All", n > 0 and ("已对 " .. n .. " 个目标开火。") or "附近没有可击杀目标。")
-end
-
-task.spawn(function()
-    while ScriptAlive and task.wait(0.1) do
-        if S.wallbang then
-            local c = getChar()
-            local tool = c and c:FindFirstChildWhichIsA("Tool")
-            if tool then
-                local pos = getAimPosition("Head", 1e9, true, false, 1000, 0)
-                if pos then
-                    pcall(function()
-                        workspace.CurrentCamera.CFrame = CFrame.new(workspace.CurrentCamera.CFrame.Position, pos)
-                        tool:Activate()
-                    end)
-                end
-            end
         end
     end
 end)
@@ -3398,29 +3523,39 @@ local function updateWorldESP()
         "Hovercraft Workspace", "Submarine Workspace",
     }
 
+    local function paintVehicle(model)
+        local h = vehicleHighlights[model]
+        if S.espVehicles then
+            if not h or not h.Parent then
+                h = Instance.new("Highlight")
+                h.Name = "WT_Merge_VehicleESP"
+                h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+                h.Parent = model
+                vehicleHighlights[model] = h
+            end
+            h.Enabled = true
+            h.FillColor = Color3.fromRGB(60, 160, 255)
+            h.OutlineColor = Color3.fromRGB(160, 220, 255)
+            h.FillTransparency = 0.55
+            h.OutlineTransparency = 0
+        elseif h then
+            h.Enabled = false
+        end
+    end
+
+    for _, rec in ipairs(getVehicleRecords()) do
+        if rec.model.Parent and not (rec.player and sameTeam(rec.player)) then
+            paintVehicle(rec.model)
+        end
+    end
+
     if gs then
         for _, name in ipairs(names) do
             local folder = gs:FindFirstChild(name)
             if folder then
                 for _, model in ipairs(folder:GetChildren()) do
                     if model:IsA("Model") then
-                        local h = vehicleHighlights[model]
-                        if S.espVehicles then
-                            if not h or not h.Parent then
-                                h = Instance.new("Highlight")
-                                h.Name = "WT_Merge_VehicleESP"
-                                h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-                                h.Parent = model
-                                vehicleHighlights[model] = h
-                            end
-                            h.Enabled = true
-                            h.FillColor = Color3.fromRGB(60, 160, 255)
-                            h.OutlineColor = Color3.fromRGB(160, 220, 255)
-                            h.FillTransparency = 0.55
-                            h.OutlineTransparency = 0
-                        elseif h then
-                            h.Enabled = false
-                        end
+                        paintVehicle(model)
                     end
                 end
             end
@@ -3590,7 +3725,7 @@ local function updateSkeletonESP()
         local hum = char and char:FindFirstChild("Humanoid")
         local hrp = char and char:FindFirstChild("HumanoidRootPart")
         if not char or not hum or hum.Health <= 0 or p == LP or not hrp
-            or (S.espTeamCheck and LP.Team and p.Team == LP.Team)
+            or (S.espTeamCheck and sameTeam(p))
             or (hrp.Position - myHrp.Position).Magnitude > S.espMaxDist then
             hideSkeleton(t)
         else
@@ -3866,6 +4001,42 @@ local function setAntiAfk(on)
     end
 end
 
+-- [通用工具] 防虚空 + Ctrl + 左键点击传送
+task.spawn(function()
+    while ScriptAlive and task.wait(0.5) do
+        if S.antiVoid then
+            local hrp = getHRP()
+            if hrp and hrp.Position.Y < -120 then
+                local spawn = workspace:FindFirstChildWhichIsA("SpawnLocation")
+                if spawn then
+                    hrp.CFrame = spawn.CFrame + Vector3.new(0, 6, 0)
+                else
+                    hrp.CFrame = CFrame.new(0, 80, 0)
+                end
+                notify("Anti-Void", "检测到坠落虚空，已拉回。")
+            end
+        end
+    end
+end)
+
+connect(UIS.InputBegan, function(input, processed)
+    if processed or not S.clickTp then return end
+    if input.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
+    if not UIS:IsKeyDown(Enum.KeyCode.LeftControl) then return end
+    local cam = workspace.CurrentCamera
+    local hrp = getHRP()
+    if not cam or not hrp then return end
+    local m = UIS:GetMouseLocation()
+    local ray = cam:ViewportPointToRay(m.X, m.Y)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = {LP.Character}
+    local hit = workspace:Raycast(ray.Origin, ray.Direction * 5000, params)
+    if hit then
+        hrp.CFrame = CFrame.new(hit.Position + Vector3.new(0, 3, 0))
+    end
+end)
+
 task.spawn(function()
     while ScriptAlive and task.wait(1) do
         if S.autoRebirth and getCash() >= 500000 then
@@ -3923,36 +4094,16 @@ end)
 
 task.spawn(function()
     while ScriptAlive and task.wait(3) do
-        if S.autoArmor then
-            local t = findMyTycoon()
-            local ess = t and t:FindFirstChild("Essentials")
-            if ess then
-                local armor = findArmor(ess, S.armorTier)
-                local hrp = getHRP()
-                if armor and hrp and (armor.Position - hrp.Position).Magnitude > 8 then
-                    local old = hrp.CFrame
-                    hrp.CFrame = armor.CFrame + Vector3.new(0, 3, 0)
-                    task.wait(0.4)
-                    touch(armor)
-                    task.wait(0.3)
-                    hrp.CFrame = old
-                elseif armor then
-                    touch(armor)
-                end
-            end
-        end
-    end
-end)
-
-task.spawn(function()
-    while ScriptAlive and task.wait(3) do
         if S.autoRepair then
-            local base = workspace:FindFirstChild("Base") or workspace:FindFirstChild("PlayerBase")
+            local base = findMyTycoon() or workspace:FindFirstChild("Base") or workspace:FindFirstChild("PlayerBase")
             if base then
                 for _, part in ipairs(base:GetDescendants()) do
                     if part:IsA("BasePart") and (part.Name:match("Wall") or part.Name:match("Defense")) then
-                        local ok, hp = pcall(function() return part.Health, part.MaxHealth end)
-                        if ok and hp and part.Health and part.MaxHealth and part.Health < part.MaxHealth * 0.5 then
+                        local hpObj = part:FindFirstChild("Health") or part:FindFirstChild("HP")
+                        local health = hpObj and hpObj:IsA("ValueBase") and hpObj.Value or part.Health
+                        local maxObj = part:FindFirstChild("MaxHealth") or part:FindFirstChild("MaxHP")
+                        local maxHealth = maxObj and maxObj:IsA("ValueBase") and maxObj.Value or part.MaxHealth
+                        if health and maxHealth and health < maxHealth * 0.5 then
                             local hrp = getHRP()
                             if hrp then
                                 hrp.CFrame = part.CFrame + Vector3.new(0, 3, 0)
@@ -4290,7 +4441,14 @@ local function runDiagnostics()
     local bfs = RS:FindFirstChild("BulletFireSystem")
     local fast = bfs and bfs:FindFirstChild("FastCastRedux")
     local active = fast and fast:FindFirstChild("ActiveCast")
-    table.insert(lines, "ActiveCast: " .. (active and "找到" or "缺失"))
+    table.insert(lines, "旧版 ActiveCast: " .. (active and "找到" or "缺失"))
+    table.insert(lines, "ACS CreateBullet: " .. (resolveACS() and "已定位" or "缺失"))
+    table.insert(lines, "Silent 模式: " .. tostring(silent.mode or "未注入"))
+    table.insert(lines, "Silent 命中: " .. tostring(silent.assisted or 0) .. "/" .. tostring(silent.shots or 0))
+    local npcCount = 0
+    for _ in pairs(npcCache) do npcCount = npcCount + 1 end
+    table.insert(lines, "NPC: " .. tostring(npcCount))
+    table.insert(lines, "载具(HeatseekSeat): " .. tostring(#getVehicleRecords()))
     table.insert(lines, "Tycoon: " .. (findMyTycoon() and "找到" or "未找到"))
     table.insert(lines, "RebirthEVT: " .. (RS:FindFirstChild("RebirthEVT") and "找到" or "缺失"))
     local gs = workspace:FindFirstChild("Game Systems")
@@ -4303,7 +4461,7 @@ local hotkeys = {
     {key = Enum.KeyCode.RightShift, flag = "aimbot", label = "Aimbot"},
     {key = Enum.KeyCode.X, flag = "esp", label = "ESP"},
     {key = Enum.KeyCode.F, flag = "fly", label = "Fly"},
-    {key = Enum.KeyCode.G, flag = "godMode", label = "God Mode"},
+    {key = Enum.KeyCode.G, flag = "antiVoid", label = "Anti-Void"},
     {key = Enum.KeyCode.V, flag = "silent", label = "Silent Aim"},
 }
 
@@ -4494,7 +4652,6 @@ local function autoClickLoop(keywords, interval, flag, label)
 end
 
 autoClickLoop({"quest", "claim", "reward", "session"}, 1.2, "autoQuest", "Auto Quest")
-autoClickLoop({"session"}, 2.5, "autoSession", "Auto Claim Session")
 autoClickLoop({"spin", "wheel", "lucky"}, 2.0, "autoSpin", "Auto Spin")
 
 autoClickLoop({"sell", "sellall", "sell all"}, 2.0, "autoSell", "Auto Sell")
@@ -4639,6 +4796,8 @@ local function unloadScript()
     end
     freezeSaved = nil
     pcall(clearVehicleBoost)
+    pcall(unbindFlares)
+    if silent.create and restorefunction then pcall(restorefunction, silent.create) end
     S.antiAim = false
     if antiAimSaved ~= nil then
         local ac = getChar()
@@ -5387,8 +5546,8 @@ end)()
 
 local function buildUI()
 Window = Rayfield:CreateWindow({
-    Name = T("War Tycoon | OpenSource Merge v2.8"),
-    LoadingTitle = T("正在装配 13 个开源模块"),
+    Name = T("War Tycoon | OpenSource Merge v3.0"),
+    LoadingTitle = T("正在装配 2026 兼容核心"),
     LoadingSubtitle = "Silent Aim · Aimbot · ESP · Farm · RPG · HUD",
     Theme = "Ocean",
     ConfigurationSaving = {Enabled = false},
@@ -5520,20 +5679,6 @@ CombatTab:CreateParagraph({
 })
 
 CombatTab:CreateToggle({
-    Name = T("Lock-On（毒刺/标枪锁定）"),
-    CurrentValue = S.lockOn,
-    Flag = "lockOn",
-    Callback = function(v) S.lockOn = v end,
-})
-
-CombatTab:CreateToggle({
-    Name = T("RPG Spam（全体连发）"),
-    CurrentValue = S.rpgSpam,
-    Flag = "rpgSpam",
-    Callback = function(v) S.rpgSpam = v end,
-})
-
-CombatTab:CreateToggle({
     Name = T("Hitbox 放大"),
     CurrentValue = S.hitboxOn,
     Flag = "hitbox",
@@ -5551,10 +5696,13 @@ CombatTab:CreateSlider({
 })
 
 CombatTab:CreateToggle({
-    Name = T("No Recoil（无后坐/无扩散）"),
+    Name = T("No Recoil（无后坐/无扩散/无晃动/无下坠）"),
     CurrentValue = S.noRecoil,
     Flag = "noRecoil",
-    Callback = function(v) S.noRecoil = v end,
+    Callback = function(v)
+        S.noRecoil, S.noSpread, S.noSway, S.noDrop = v, v, v, v
+        applyGunMods()
+    end,
 })
 
 CombatTab:CreateToggle({
@@ -5565,27 +5713,6 @@ CombatTab:CreateToggle({
 })
 
 CombatTab:CreateSection(T("Gun Mods（Austin/nobulem 主流项）"))
-
-CombatTab:CreateToggle({
-    Name = T("No Spread（无扩散）"),
-    CurrentValue = S.noSpread,
-    Flag = "noSpread",
-    Callback = function(v) S.noSpread = v; applyGunMods() end,
-})
-
-CombatTab:CreateToggle({
-    Name = T("No Sway（无晃动）"),
-    CurrentValue = S.noSway,
-    Flag = "noSway",
-    Callback = function(v) S.noSway = v; applyGunMods() end,
-})
-
-CombatTab:CreateToggle({
-    Name = T("No Bullet Drop（无弹道下坠）"),
-    CurrentValue = S.noDrop,
-    Flag = "noDrop",
-    Callback = function(v) S.noDrop = v; applyGunMods() end,
-})
 
 CombatTab:CreateToggle({
     Name = T("Fast Bullets（高速弹）"),
@@ -5628,41 +5755,10 @@ CombatTab:CreateToggle({
 })
 
 CombatTab:CreateToggle({
-    Name = T("Multi Target（多目标依次开火）"),
-    CurrentValue = S.multiTarget,
-    Flag = "multiTarget",
-    Callback = function(v) S.multiTarget = v end,
-})
-
-CombatTab:CreateSlider({
-    Name = T("Multi Target 数量"),
-    Range = {2, 6},
-    Increment = 1,
-    Suffix = " 人",
-    CurrentValue = S.multiCount or 3,
-    Flag = "multiCount",
-    Callback = function(v) S.multiCount = v end,
-})
-
-CombatTab:CreateToggle({
     Name = T("Extended Silent Aim（忽略 FOV 全屏命中）"),
     CurrentValue = S.silentExtend,
     Flag = "silentExtend",
     Callback = function(v) S.silentExtend = v end,
-})
-
-CombatTab:CreateToggle({
-    Name = T("Vehicle Aim（载具武器自动瞄准）"),
-    CurrentValue = S.vehicleAim,
-    Flag = "vehicleAim",
-    Callback = function(v) S.vehicleAim = v end,
-})
-
-CombatTab:CreateToggle({
-    Name = T("God Mode（客户端无敌回血）"),
-    CurrentValue = S.godMode,
-    Flag = "godMode",
-    Callback = function(v) S.godMode = v end,
 })
 
 CombatTab:CreateToggle({
@@ -5672,26 +5768,14 @@ CombatTab:CreateToggle({
     Callback = function(v) S.autoFlares = v end,
 })
 
-CombatTab:CreateButton({
-    Name = T("Kill All（对全部敌人依次开火）"),
-    Callback = function() killAll() end,
-})
-
-CombatTab:CreateToggle({
-    Name = T("Rage Mode（无视 FOV 与墙体）"),
-    CurrentValue = S.rage,
-    Flag = "rage",
-    Callback = function(v) S.rage = v end,
-})
-
-CombatTab:CreateToggle({
-    Name = T("Wallbang（穿墙开火）"),
-    CurrentValue = S.wallbang,
-    Flag = "wallbang",
-    Callback = function(v) S.wallbang = v end,
-})
-
 CombatTab:CreateSection(T("Silent Aim 进阶 [S12]"))
+
+CombatTab:CreateToggle({
+    Name = T("瞄准 NPC（士兵/敌人）"),
+    CurrentValue = S.aimNpc,
+    Flag = "aimNpc",
+    Callback = function(v) S.aimNpc = v end,
+})
 
 CombatTab:CreateToggle({
     Name = T("Silent Aim 队伍检查"),
@@ -6353,13 +6437,6 @@ FarmTab:CreateToggle({
 })
 
 FarmTab:CreateToggle({
-    Name = T("Auto Claim Session（自动领赛季奖励）"),
-    CurrentValue = S.autoSession,
-    Flag = "autoSession",
-    Callback = function(v) S.autoSession = v end,
-})
-
-FarmTab:CreateToggle({
     Name = T("Auto Open Doors（自动开门）"),
     CurrentValue = S.autoOpenDoors,
     Flag = "autoOpenDoors",
@@ -6417,13 +6494,6 @@ FarmTab:CreateSlider({
     CurrentValue = S.healThreshold or 50,
     Flag = "healThreshold",
     Callback = function(v) S.healThreshold = v end,
-})
-
-FarmTab:CreateToggle({
-    Name = T("Auto Armor（自动回基地穿甲）"),
-    CurrentValue = S.autoArmor,
-    Flag = "autoArmor",
-    Callback = function(v) S.autoArmor = v end,
 })
 
 FarmTab:CreateToggle({
@@ -6772,6 +6842,22 @@ MiscTab:CreateButton({
     Callback = function() serverHop() end,
 })
 
+MiscTab:CreateSection(T("通用工具"))
+
+MiscTab:CreateToggle({
+    Name = T("防坠落虚空"),
+    CurrentValue = S.antiVoid,
+    Flag = "antiVoid",
+    Callback = function(v) S.antiVoid = v end,
+})
+
+MiscTab:CreateToggle({
+    Name = T("Ctrl + 点击传送"),
+    CurrentValue = S.clickTp,
+    Flag = "clickTp",
+    Callback = function(v) S.clickTp = v end,
+})
+
 MiscTab:CreateSection(T("娱乐 / 世界"))
 
 MiscTab:CreateToggle({
@@ -6850,7 +6936,7 @@ MiscTab:CreateSection(T("热键"))
 
 MiscTab:CreateParagraph({
     Title = T("快捷键（不占用聊天输入）"),
-    Content = T("RightShift = Aimbot ｜ X = ESP ｜ F = Fly ｜ G = God Mode ｜ V = Silent Aim"),
+    Content = T("RightShift = Aimbot ｜ X = ESP ｜ F = Fly ｜ G = 防虚空 ｜ V = Silent Aim"),
 })
 
 MiscTab:CreateSection(T("危险区"))
@@ -6876,7 +6962,6 @@ MiscTab:CreateButton({
         S.autoCapture = false
         S.autoRebirth = false
         S.autoHeal = false
-        S.autoArmor = false
         S.autoRepair = false
         S.autoGradient = false
         S.autoCrate = false
@@ -6920,8 +7005,6 @@ MiscTab:CreateButton({
         S.hudPlayers = false
         S.skeletonEsp = false
         S.hitLogs = false
-        S.lockOn = false
-        S.rpgSpam = false
         S.joinNotify = false
         S.keepGunWater = false
         S.autoSell = false
@@ -6932,21 +7015,16 @@ MiscTab:CreateButton({
         S.fullAuto = false
         S.alwaysChambered = false
         S.skipFriends = false
-        S.multiTarget = false
         S.silentExtend = false
-        S.vehicleAim = false
-        S.godMode = false
         S.autoFlares = false
         S.weaponEsp = false
         S.espBoxFill = false
         S.espHealthText = false
         S.offScreenArrow = false
         S.autoDrones = false
-        S.autoSession = false
         S.autoOpenDoors = false
-        S.killAll = false
-        S.rage = false
-        S.wallbang = false
+        S.antiVoid = false
+        S.clickTp = false
         S.bhop = false
         S.vehSpeed = false
         S.vehFly = false
@@ -7244,4 +7322,4 @@ if getgenv then
     pcall(function() getgenv().WT_Merge_Unload = unloadScript end)
 end
 
-notify("War Tycoon Merge v2.8", "Loaded / 已加载：6 languages, music player, 170+ features.")
+notify("War Tycoon Merge v3.0", "Loaded / 已加载：ACS Silent Aim、NPC/载具识别、通用工具、6 语言、音乐播放器。")
